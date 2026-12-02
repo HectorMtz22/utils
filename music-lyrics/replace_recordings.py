@@ -158,7 +158,15 @@ def find_playlists(root):
 
 
 AUDIO_EXTS = (".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac")
-PROMPT_HELP = "[y] yes  [n] no  [a] yes to all remaining  [q] stop, decline the rest: "
+PROMPT_HELP = {
+    "isrc": "[y] yes  [n] no  [a] yes to all remaining folders (name matches are still asked "
+            "one by one)  [q] stop, decline the rest: ",
+    "name": "[y] yes  [n] no  [a] yes to all remaining name matches  [q] stop, decline the rest: ",
+}
+
+
+def _plural(n, word):
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
 def move_to_trash(path, root):
@@ -204,8 +212,11 @@ def _prompts(plan, root):
 
 def confirm(plan, ask=input, root=""):
     approved, declined = [], []
-    answer = ""
+    answer, section = "", "isrc"
     for text, matches in _prompts(plan, root):
+        if matches[0].how != section:  # "a" never carries over into the name matches
+            section = matches[0].how
+            answer = "" if answer == "a" else answer
         if answer == "q":
             declined += matches
             continue
@@ -213,7 +224,7 @@ def confirm(plan, ask=input, root=""):
             print(text)
             answer = ""
             while answer not in ("y", "n", "a", "q"):
-                answer = ask(PROMPT_HELP).strip().lower()
+                answer = ask(PROMPT_HELP[section]).strip().lower()
         (approved if answer in ("y", "a") else declined).extend(matches)
     return approved, declined
 
@@ -272,7 +283,7 @@ def _write(path, text):
 
 def _print_header(root, plan, n_recordings):
     print(f"Library: {root}")
-    print(f"  {n_recordings} recordings found")
+    print(f"  {_plural(n_recordings, 'recording')} found")
     print(f"  {len(plan.exact)} exact matches (same ISRC)")
     print(f"  {len(plan.by_name)} name matches (same artist + title, you confirm each)")
     print(f"  {len(plan.no_copy)} with no Tidal copy (kept)")
@@ -302,19 +313,23 @@ def _fix_playlists(playlists, moved, root):
 
 
 def _move_all(approved, root):
+    """Move approved recordings. Returns (done, failed, not_reached); Ctrl-C stops the loop."""
     done, failed = [], []
-    print(f"\nReplacing {len(approved)} recording(s)...")
-    for m in approved:
+    print(f"\nReplacing {_plural(len(approved), 'recording')}...")
+    for i, m in enumerate(approved):
         rel = os.path.relpath(m.recording.path, root)
         try:
             move_to_trash(m.recording.path, root)
+        except KeyboardInterrupt:
+            print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
+            return done, failed, approved[i:]
         except OSError as e:
             print(f"  ✗ Could not move {rel}: {e}")
             failed.append((m, str(e)))
         else:
             print(f"  ✓ {rel}")
             done.append(m)
-    return done, failed
+    return done, failed, []
 
 
 def _preview_changes(playlists, matches):
@@ -328,13 +343,18 @@ def _preview_changes(playlists, matches):
 
 
 def _apply(root, plan, playlists, ask):
-    approved, declined = confirm(plan, ask=ask, root=root)
+    try:
+        approved, declined = confirm(plan, ask=ask, root=root)
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled — nothing changed.")
+        return 1
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
-    done, failed = _move_all(approved, root)
+    done, failed, not_reached = _move_all(approved, root)
+    declined += not_reached
     moved = {m.recording.path: m.tidal.path for m in done}
     changes = _fix_playlists(playlists, moved, root)
     report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed)
-    name = f"report-{datetime.now():%Y-%m-%d-%H%M}.md"
+    name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
     path = os.path.join(root, TRASH_DIR, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     _write(path, report)
@@ -344,6 +364,9 @@ def _apply(root, plan, playlists, ask):
     print(f"→ Report: {path}")
     print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)} "
           f"and restore the playlists from their .bak files.")
+    print("→ Moved recordings took their .lrc with them: run "
+          "`uv run python lyrics_on_nas.py` to fetch lyrics for the Tidal copies.")
+    return 0
 
 
 def main(argv=None, ask=input):
@@ -360,12 +383,11 @@ def main(argv=None, ask=input):
     _print_header(root, plan, sum(t.kind == "recording" for t in tracks))
     playlists = find_playlists(root)
     if args.apply:
-        _apply(root, plan, playlists, ask)
-        return 0
+        return _apply(root, plan, playlists, ask)
     matches = plan.exact + plan.by_name
     print()
     print(render_report(matches, [], plan, _preview_changes(playlists, matches), _dead_by_playlist(playlists, root), root, applied=False))
-    print(f"Nothing changed. Run again with --apply to replace {len(matches)} recordings.")
+    print(f"Nothing changed. Run again with --apply to replace {_plural(len(matches), 'recording')}.")
     return 0
 
 

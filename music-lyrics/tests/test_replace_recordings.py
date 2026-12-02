@@ -1,5 +1,6 @@
 import pytest
 import os
+import re
 import unicodedata
 
 import replace_recordings as rr
@@ -264,13 +265,32 @@ def test_confirm_reasks_on_invalid_answer(tmp_path):
 
 def test_confirm_all_approves_rest(tmp_path):
     plan = rr.Plan(
-        exact=[_match(tmp_path, "Rec1", "a.flac"), _match(tmp_path, "Rec2", "b.flac")],
-        by_name=[_match(tmp_path, "Rec3", "c.flac", "name")],
+        exact=[_match(tmp_path, "Rec1", "a.flac"), _match(tmp_path, "Rec2", "b.flac"),
+               _match(tmp_path, "Rec3", "c.flac")],
+        by_name=[_match(tmp_path, "Rec4", "d.flac", "name")],
     )
-    approved, declined = rr.confirm(plan, ask=_answers("n", "a"))
+    approved, declined = rr.confirm(plan, ask=_answers("n", "a", "n"))
     assert [m.recording.path for m in approved] == [
         str(tmp_path / "Rec2" / "b.flac"), str(tmp_path / "Rec3" / "c.flac")]
-    assert len(declined) == 1
+    assert len(declined) == 2
+
+
+def test_confirm_all_in_exact_section_still_asks_name_matches(tmp_path):
+    plan = rr.Plan(
+        exact=[_match(tmp_path, "Rec1", "a.flac"), _match(tmp_path, "Rec2", "b.flac")],
+        by_name=[_match(tmp_path, "Rec3", "c.flac", "name"), _match(tmp_path, "Rec4", "d.flac", "name")],
+    )
+    asked = []
+    replies = iter(["a", "n", "a"])
+
+    def ask(prompt=""):
+        asked.append(prompt)
+        return next(replies)
+
+    approved, declined = rr.confirm(plan, ask=ask)
+    assert len(asked) == 3  # exact "a", first name match "n", second name match "a"
+    assert [m.how for m in approved] == ["isrc", "isrc", "name"]
+    assert [m.recording.path for m in declined] == [str(tmp_path / "Rec3" / "c.flac")]
 
 
 def test_confirm_quit_declines_rest(tmp_path):
@@ -384,3 +404,60 @@ def test_main_preview_reports_playlist_changes(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "list.m3u: 1 line(s)" in out
     assert playlist.read_text() == "Rec/a.flac\n" and not (root / "list.m3u.bak").exists()
+
+
+def test_main_apply_ctrl_c_mid_move_still_fixes_playlists_and_reports(tmp_path, capsys, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    make_flac(root / "Rec" / "b.flac", artist="A", title="U", isrc="X2", musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / "b.flac", vendor=TIDAL_VENDOR, artist="A", title="U",
+              isrc="X2", upc="u")
+    playlist.write_text("Rec/a.flac\nRec/b.flac\n", encoding="utf-8")
+    real = rr.move_to_trash
+    calls = []
+
+    def flaky(path, root_):
+        calls.append(path)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(path, root_)
+
+    monkeypatch.setattr(rr, "move_to_trash", flaky)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert not os.path.exists(rec) and (root / "Rec" / "b.flac").exists()
+    assert playlist.read_text() == "Tidal/a.flac\nRec/b.flac\n"
+    out = capsys.readouterr().out
+    assert "⚠ Stopped by user — finishing up with the 1 files already moved" in out
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "## Kept — declined\n- Rec/b.flac" in report
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, EOFError])
+def test_main_apply_cancel_at_prompt_changes_nothing(tmp_path, capsys, exc):
+    root, rec, playlist = _library(tmp_path)
+
+    def ask(prompt=""):
+        raise exc
+
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=ask) == 1
+    assert "Cancelled — nothing changed." in capsys.readouterr().out
+    assert os.path.exists(rec) and not (root / rr.TRASH_DIR).exists()
+
+
+def test_main_apply_report_name_has_seconds(tmp_path):
+    root, _, _ = _library(tmp_path)
+    rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y")
+    name = next((root / rr.TRASH_DIR).glob("report-*.md")).name
+    assert re.fullmatch(r"report-\d{4}-\d\d-\d\d-\d{6}\.md", name)
+
+
+def test_main_apply_final_summary_suggests_fetching_lyrics(tmp_path, capsys):
+    root, _, _ = _library(tmp_path)
+    rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y")
+    assert "lyrics_on_nas.py" in capsys.readouterr().out
+
+
+def test_main_preview_singular_recording(tmp_path, capsys):
+    root, _, _ = _library(tmp_path)
+    rr.main(["--music-dir", str(root)])
+    out = capsys.readouterr().out
+    assert "1 recording found" in out and "replace 1 recording." in out
