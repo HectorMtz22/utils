@@ -79,12 +79,13 @@ def normalize(text):
     text = unicodedata.normalize("NFKD", text)
     text = "".join(c for c in text if not unicodedata.combining(c)).lower()
     text = re.sub(r"\(.*?\)|\[.*?\]", "", text)
-    return re.sub(r"[^a-z0-9]", "", text)
+    return "".join(c for c in text if c.isalnum())
 
 
 def name_key(track):
     first_artist = re.split(r",|;|&| feat", track.artist, maxsplit=1)[0]
-    return normalize(first_artist) + "|" + normalize(track.title)
+    artist, title = normalize(first_artist), normalize(track.title)
+    return f"{artist}|{title}" if artist and title else ""
 
 
 def build_plan(tracks):
@@ -95,12 +96,13 @@ def build_plan(tracks):
     for t in candidates:
         if t.isrc:
             by_isrc.setdefault(t.isrc.upper(), t)
-        by_key.setdefault(name_key(t), []).append(t)
+        if name_key(t):
+            by_key.setdefault(name_key(t), []).append(t)
     for rec in (t for t in tracks if t.kind == "recording"):
         tidal = by_isrc.get(rec.isrc.upper()) if rec.isrc else None
         if tidal:
             plan.exact.append(Match(rec, tidal, "isrc"))
-        elif name_key(rec) in by_key:
+        elif name_key(rec) and name_key(rec) in by_key:
             closest = min(by_key[name_key(rec)], key=lambda t: abs(t.duration - rec.duration))
             plan.by_name.append(Match(rec, closest, "name"))
         else:

@@ -128,3 +128,19 @@ def test_build_plan_collects_uncertain():
     o = rr.Track(path="o.flac", kind="other")
     plan = rr.build_plan([u, o])
     assert plan.uncertain == [u] and plan.no_copy == []
+
+
+def test_normalize_keeps_cjk():
+    assert rr.normalize("晴天") == "晴天"
+
+
+def test_build_plan_empty_title_never_name_matches():
+    r = rec("r.flac", artist="A", title="")
+    t = tidal("t.flac", artist="A", title="")
+    assert rr.build_plan([r, t]).no_copy == [r]
+
+
+def test_build_plan_different_cjk_titles_do_not_match():
+    r = rec("r.flac", artist="周杰倫", title="晴天")
+    t = tidal("t.flac", artist="周杰倫", title="七里香")
+    assert rr.build_plan([r, t]).no_copy == [r]
