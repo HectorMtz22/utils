@@ -34,11 +34,13 @@ album folder (exact matches) or per song (name matches): `y` yes, `n` no,
 `a` yes to all remaining (folders only; name matches are always asked one by
 one), `q` stop and decline the rest. Approved recordings
 (and their `.lrc`) are moved to `<library>/_replaced_recordings/`, and `.m3u` /
-`.m3u8` playlists are repointed to the Tidal files (the original is saved once
-as `<playlist>.bak`). A report is written to
-`_replaced_recordings/report-YYYY-MM-DD-HHMMSS.md`.
+`.m3u8` playlists are repointed to the Tidal files (each run saves the playlist
+as it was just before as `<playlist>.bak`, replacing any older one). A report is
+written to `_replaced_recordings/report-YYYY-MM-DD-HHMMSS.md`.
 Ctrl-C while moving stops cleanly: playlists for files already moved are still
-fixed and the report is still written.
+fixed and the report is still written. A song moves with its `.lrc` or not at
+all, and a playlist that can't be updated (or Ctrl-C while updating them) is
+listed in the report instead of stopping it.
 
 The `.lrc` moves with its recording, so the Tidal copy may lack lyrics: run
 `uv run python lyrics_on_nas.py` afterwards to fetch them.

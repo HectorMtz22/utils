@@ -428,7 +428,9 @@ def test_main_apply_ctrl_c_mid_move_still_fixes_playlists_and_reports(tmp_path, 
     out = capsys.readouterr().out
     assert "⚠ Stopped by user — finishing up with the 1 files already moved" in out
     report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
-    assert "## Kept — declined\n- Rec/b.flac" in report
+    assert "## Kept — declined\n(none)" in report
+    assert "## Kept — not reached (stopped)\n- Rec/b.flac" in report
+    assert "1 not reached" in out and "kept 0 you declined" in out
 
 
 @pytest.mark.parametrize("exc", [KeyboardInterrupt, EOFError])
@@ -461,3 +463,59 @@ def test_main_preview_singular_recording(tmp_path, capsys):
     rr.main(["--music-dir", str(root)])
     out = capsys.readouterr().out
     assert "1 recording found" in out and "replace 1 recording." in out
+
+
+@pytest.mark.parametrize("exc", [PermissionError, KeyboardInterrupt])
+def test_move_to_trash_puts_audio_back_if_lrc_move_fails(tmp_path, monkeypatch, exc):
+    song = tmp_path / "Rec" / "a.flac"
+    song.parent.mkdir()
+    song.write_bytes(b"x")
+    (tmp_path / "Rec" / "a.lrc").write_text("lyrics")
+    real = rr.shutil.move
+
+    def flaky(src, dst):
+        if src.endswith(".lrc"):
+            raise exc
+        return real(src, dst)
+
+    monkeypatch.setattr(rr.shutil, "move", flaky)
+    with pytest.raises(exc):
+        rr.move_to_trash(str(song), str(tmp_path))
+    assert song.read_bytes() == b"x"
+    assert not (tmp_path / rr.TRASH_DIR / "Rec" / "a.flac").exists()
+
+
+def test_main_apply_unwritable_playlist_still_fixes_others_and_reports(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    locked = root / "a-locked.m3u"
+    locked.write_text("Rec/a.flac\n", encoding="utf-8")
+    locked.chmod(0o444)
+    try:
+        assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    finally:
+        locked.chmod(0o644)
+    assert playlist.read_text() == "Tidal/a.flac\n"
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "## Playlists not updated\n- a-locked.m3u:" in report
+    assert "- Rec/a.flac -> Tidal/a.flac" in report
+
+
+def test_main_apply_ctrl_c_while_fixing_playlists_still_reports(tmp_path, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rr, "rewrite_playlist", interrupted)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "- Rec/a.flac -> Tidal/a.flac" in report
+    assert "## Playlists not updated\n- list.m3u: stopped by user" in report
+
+
+def test_main_apply_second_run_backs_up_current_playlist(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    (root / "list.m3u.bak").write_text("stale\n", encoding="utf-8")
+    playlist.write_text("Mine.flac\nRec/a.flac\n", encoding="utf-8")
+    rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y")
+    assert (root / "list.m3u.bak").read_text() == "Mine.flac\nRec/a.flac\n"
