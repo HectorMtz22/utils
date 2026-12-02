@@ -48,7 +48,8 @@ and no per-song question. Recordings with an exact ISRC match are replaced as
 above (playlists repointed). Every other recording is moved to
 `_replaced_recordings/` as well, after you confirm each folder. Their playlist
 entries can't be repointed, so they will be broken: the preview and the report
-list them under "Playlists with removed songs".
+list them under "Playlists with removed songs". A playlist left with nothing
+but removed recordings is deleted (moved to `_replaced_recordings/` too).
 
 ```bash
 uv run python replace_recordings.py --all-recordings            # preview

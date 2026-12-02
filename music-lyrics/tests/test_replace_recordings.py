@@ -512,38 +512,46 @@ def test_broken_by_removal_counts_entries_per_playlist(tmp_path):
 def _mixed_library(tmp_path):
     root, rec, playlist = _library(tmp_path)
     solo = make_flac(root / "Rec" / "b.flac", artist="B", title="Solo", musicbrainz_trackid="mb2")
-    solo_list = root / "solo.m3u"
-    solo_list.write_text("Rec/b.flac\n", encoding="utf-8")
-    return root, rec, solo, playlist, solo_list
+    solo_list = root / "solo.m3u"  # only removed songs: gets deleted
+    solo_list.write_text("#EXTM3U\nRec/b.flac\n", encoding="utf-8")
+    mix_list = root / "mix.m3u"  # one removed, one replaced: kept
+    mix_list.write_text("Rec/b.flac\nRec/a.flac\n", encoding="utf-8")
+    return root, rec, solo, playlist, solo_list, mix_list
 
 
 def test_main_all_recordings_preview(tmp_path, capsys):
-    root, rec, solo, playlist, solo_list = _mixed_library(tmp_path)
+    root, rec, solo, playlist, solo_list, mix_list = _mixed_library(tmp_path)
     assert rr.main(["--all-recordings", "--music-dir", str(root)], ask=_answers()) == 0
     out = capsys.readouterr().out
     assert "1 with no exact Tidal match (removed)" in out
     assert "name matches" not in out
     assert "# Replace and remove recordings report" in out
     assert "- Would replace: 1\n- Would remove: 1\n" in out
-    assert "## Playlists with removed songs" in out and "solo.m3u: 1 line(s)" in out
+    assert "## Playlists with removed songs\n- mix.m3u: 1 line(s)\n" in out
+    assert "## Playlists to delete (only removed songs)\n- solo.m3u\n" in out
     assert "--apply to replace 1 and remove 1 recording(s)." in out
-    assert os.path.exists(rec) and os.path.exists(solo) and not (root / rr.TRASH_DIR).exists()
+    assert os.path.exists(rec) and os.path.exists(solo) and solo_list.exists()
+    assert not (root / rr.TRASH_DIR).exists()
 
 
 def test_main_all_recordings_apply_repoints_matches_and_removes_the_rest(tmp_path, capsys):
-    root, rec, solo, playlist, solo_list = _mixed_library(tmp_path)
+    root, rec, solo, playlist, solo_list, mix_list = _mixed_library(tmp_path)
     args = ["--all-recordings", "--apply", "--music-dir", str(root)]
     assert rr.main(args, ask=lambda p="": "y") == 0
     trash = root / rr.TRASH_DIR
     assert (trash / "Rec" / "a.flac").exists() and (trash / "Rec" / "b.flac").exists()
     assert playlist.read_text() == "Tidal/a.flac\n"
-    assert solo_list.read_text() == "Rec/b.flac\n" and not (root / "solo.m3u.bak").exists()
+    assert mix_list.read_text() == "Rec/b.flac\nTidal/a.flac\n"
+    assert not solo_list.exists() and not (root / "solo.m3u.bak").exists()
+    assert (trash / "solo.m3u").read_text() == "#EXTM3U\nRec/b.flac\n"
     report = next(trash.glob("report-*.md")).read_text()
     assert "- Replaced: 1\n- Removed: 1\n" in report
     assert "Rec/b.flac (removed, no exact Tidal match)" in report
-    assert "## Playlists with removed songs" in report and "solo.m3u: 1 line(s)" in report
+    assert "## Playlists with removed songs\n- mix.m3u: 1 line(s)\n" in report
+    assert "## Playlists deleted (only removed songs)\n- solo.m3u\n" in report
     out = capsys.readouterr().out
-    assert "✓ Replaced 1, removed 1," in out and "1 playlist(s) now point at removed songs" in out
+    assert "✓ Replaced 1, removed 1," in out and "deleted 1 playlist(s)" in out
+    assert "1 playlist(s) now point at removed songs" in out
 
 
 def test_main_all_recordings_only_removals_no_bak_or_lyrics_hint(tmp_path, capsys):
@@ -600,3 +608,17 @@ def test_main_all_recordings_removes_name_match_without_asking(tmp_path):
     assert rr.main(["--all-recordings", "--apply", "--music-dir", str(root)], ask=ask) == 0
     assert len(prompts) == 1 and "name" not in prompts[0]
     assert (root / rr.TRASH_DIR / "Rec" / "a.flac").exists()
+
+
+def test_move_to_trash_without_lrc_leaves_sibling(tmp_path):
+    (tmp_path / "x.m3u").write_text("a.flac\n")
+    (tmp_path / "x.lrc").write_text("unrelated")
+    rr.move_to_trash(str(tmp_path / "x.m3u"), str(tmp_path), with_lrc=False)
+    assert (tmp_path / rr.TRASH_DIR / "x.m3u").exists() and (tmp_path / "x.lrc").exists()
+
+
+def test_main_default_mode_never_deletes_playlists(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    (root / "Rec" / "b.flac").write_bytes(b"")  # unreadable: kind other, untouched
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert playlist.exists()

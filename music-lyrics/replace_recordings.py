@@ -153,17 +153,25 @@ def dead_entries(text, playlist_dir):
     return [e for e in entries if e and not os.path.exists(os.path.join(playlist_dir, e))]
 
 
+def _entries(playlist):
+    return [e for e in (_entry(line) for line in _lines(_read(playlist))) if e]
+
+
 def broken_by_removal(playlists, removed):
     """{playlist: entry count} for entries pointing at removed (not replaced) recordings."""
     gone = {unicodedata.normalize("NFC", p) for p in removed}
     found = {}
     for p in playlists:
-        playlist_dir = os.path.dirname(p)
-        entries = (_entry(line) for line in _lines(_read(p)))
-        count = sum(1 for e in entries if e and _resolve(e, playlist_dir) in gone)
+        count = sum(1 for e in _entries(p) if _resolve(e, os.path.dirname(p)) in gone)
         if count:
             found[p] = count
     return found
+
+
+def split_emptied(removed_refs):
+    """(playlists left with only removed songs, the rest) from broken_by_removal's result."""
+    emptied = [p for p, n in removed_refs.items() if n == len(_entries(p))]
+    return emptied, {p: n for p, n in removed_refs.items() if p not in emptied}
 
 
 def find_playlists(root):
@@ -189,13 +197,13 @@ def _plural(n, word):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def move_to_trash(path, root):
+def move_to_trash(path, root, with_lrc=True):
     """Move a file (and its sibling .lrc) into root/_replaced_recordings/, keeping its folders."""
     rel = os.path.relpath(path, root)
     dest = os.path.join(root, TRASH_DIR, rel)
     lrc = os.path.splitext(path)[0] + ".lrc"
     lrc_dest = os.path.splitext(dest)[0] + ".lrc"
-    has_lrc = os.path.exists(lrc)
+    has_lrc = with_lrc and os.path.exists(lrc)
     for target in (dest, lrc_dest if has_lrc else None):
         if target and os.path.lexists(target):
             raise FileExistsError(f"already in trash: {os.path.relpath(target, root)}")
@@ -265,7 +273,7 @@ def _section(title, lines):
 
 
 def render_report(approved, declined, plan, playlist_changes, dead, root, applied, failed=(),
-                  removed_refs=None):
+                  removed_refs=None, deleted_playlists=()):
     rel = lambda p: _rel(p, root)
     by_folder = {}
     for m in approved:
@@ -297,6 +305,9 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     if plan.all_recordings:
         lines += _section("Playlists with removed songs", [
             f"- {rel(p)}: {n} line(s)" for p, n in sorted((removed_refs or {}).items())])
+        deleted_title = "Playlists deleted" if applied else "Playlists to delete"
+        lines += _section(f"{deleted_title} (only removed songs)", [
+            f"- {rel(p)}" for p in sorted(deleted_playlists)])
     if not plan.all_recordings:  # under --all-recordings these are removed, not kept
         lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
     lines += _section("Kept — uncertain", [f"- {rel(t.path)}" for t in plan.uncertain])
@@ -382,6 +393,20 @@ def _preview_changes(playlists, matches):
     return changes
 
 
+def _delete_playlists(emptied, root, removed_refs):
+    """Move playlists that only held removed songs to the trash; a failure keeps it as broken."""
+    deleted = []
+    for p in emptied:
+        try:
+            move_to_trash(p, root, with_lrc=False)
+        except OSError as e:
+            print(f"  ✗ Could not delete playlist {os.path.relpath(p, root)}: {e}")
+            removed_refs[p] = len(_entries(p))
+        else:
+            deleted.append(p)
+    return deleted
+
+
 def _apply(root, plan, playlists, ask):
     try:
         approved, declined = confirm(plan, ask=ask, root=root)
@@ -394,8 +419,10 @@ def _apply(root, plan, playlists, ask):
     moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
     changes = _fix_playlists(playlists, moved, root)
     removed_refs = broken_by_removal(playlists, [m.recording.path for m in done if not m.tidal])
+    emptied, removed_refs = split_emptied(removed_refs)
+    deleted = _delete_playlists(emptied, root, removed_refs)
     report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed,
-                           removed_refs=removed_refs)
+                           removed_refs=removed_refs, deleted_playlists=deleted)
     name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
     path = os.path.join(root, TRASH_DIR, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -405,8 +432,10 @@ def _apply(root, plan, playlists, ask):
     counts = f"Replaced {n_replaced}"
     if plan.all_recordings:
         counts += f", removed {len(done) - n_replaced}"
-    print(f"\n✓ {counts}, kept {len(declined)} you declined{skipped}, "
-          f"updated {len(changes)} playlist(s).")
+    playlists_done = f"updated {len(changes)} playlist(s)"
+    if plan.all_recordings:
+        playlists_done += f", deleted {len(deleted)} playlist(s)"
+    print(f"\n✓ {counts}, kept {len(declined)} you declined{skipped}, {playlists_done}.")
     if removed_refs:
         print(f"⚠ {len(removed_refs)} playlist(s) now point at removed songs (listed in the report).")
     print(f"→ Report: {path}")
@@ -438,9 +467,10 @@ def main(argv=None, ask=input):
     matches = plan.exact + plan.by_name + plan.remove
     print()
     removed_refs = broken_by_removal(playlists, [m.recording.path for m in plan.remove])
+    emptied, removed_refs = split_emptied(removed_refs)
     print(render_report(matches, [], plan, _preview_changes(playlists, matches),
                         _dead_by_playlist(playlists, root), root, applied=False,
-                        removed_refs=removed_refs))
+                        removed_refs=removed_refs, deleted_playlists=emptied))
     if plan.all_recordings:
         todo = f"replace {len(matches) - len(plan.remove)} and remove {len(plan.remove)} recording(s)"
     else:
