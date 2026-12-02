@@ -108,3 +108,47 @@ def build_plan(tracks):
         else:
             plan.no_copy.append(rec)
     return plan
+
+
+def _lines(text):
+    # not str.splitlines: it also splits on \x0b, \u2028 etc. that can appear in titles
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
+def _entry(line):
+    """Playlist entry text of a line, or "" for blank/comment lines."""
+    entry = line.rstrip("\r\n").lstrip("﻿")
+    return "" if not entry.strip() or entry.startswith("#") else entry
+
+
+def _resolve(entry, playlist_dir):
+    path = os.path.normpath(os.path.join(playlist_dir, entry))
+    return unicodedata.normalize("NFC", path)
+
+
+def rewrite_playlist(text, playlist_dir, moved):
+    nfc_moved = {unicodedata.normalize("NFC", k): v for k, v in moved.items()}
+    out, count = [], 0
+    for line in _lines(text):
+        entry = _entry(line)
+        tidal = nfc_moved.get(_resolve(entry, playlist_dir)) if entry else None
+        if tidal:
+            bom = "﻿" if line.startswith("﻿") else ""
+            ending = line[len(line.rstrip("\r\n")):]
+            line = bom + os.path.relpath(tidal, playlist_dir) + ending
+            count += 1
+        out.append(line)
+    return "".join(out), count
+
+
+def dead_entries(text, playlist_dir):
+    entries = (_entry(line) for line in _lines(text))
+    return [e for e in entries if e and not os.path.exists(os.path.join(playlist_dir, e))]
+
+
+def find_playlists(root):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != TRASH_DIR]
+        found += [os.path.join(dirpath, f) for f in filenames if f.lower().endswith((".m3u", ".m3u8"))]
+    return sorted(found)

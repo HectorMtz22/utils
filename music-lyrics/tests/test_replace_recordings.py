@@ -1,3 +1,5 @@
+import unicodedata
+
 import replace_recordings as rr
 from conftest import make_flac
 
@@ -144,3 +146,65 @@ def test_build_plan_different_cjk_titles_do_not_match():
     r = rec("r.flac", artist="周杰倫", title="晴天")
     t = tidal("t.flac", artist="周杰倫", title="七里香")
     assert rr.build_plan([r, t]).no_copy == [r]
+
+
+# ---------------------------------------------------------------------------
+# playlists
+# ---------------------------------------------------------------------------
+
+def test_rewrite_replaces_moved_entry_with_relative_tidal_path():
+    pdir = "/lib/Hmm Playlist"
+    moved = {"/lib/Hmm Playlist/12 - Limón y Sal.flac": "/lib/Jesse & Joy/Album/03. Limón y Sal.flac"}
+    text = "#EXTM3U\n12 - Limón y Sal.flac\n"
+    new, n = rr.rewrite_playlist(text, pdir, moved)
+    assert n == 1
+    assert new == "#EXTM3U\n../Jesse & Joy/Album/03. Limón y Sal.flac\n"
+
+
+def test_rewrite_handles_parent_relative_entries():
+    moved = {"/lib/A/B/x.flac": "/lib/T/Alb/x.flac"}
+    new, n = rr.rewrite_playlist("../A/B/x.flac\n", "/lib/Playlists", moved)
+    assert (new, n) == ("../T/Alb/x.flac\n", 1)
+
+
+def test_rewrite_matches_nfd_vs_nfc():
+    nfd = unicodedata.normalize("NFD", "/lib/Devuélveme/x.flac")
+    moved = {nfd: "/lib/T/y.flac"}
+    nfc_line = unicodedata.normalize("NFC", "../Devuélveme/x.flac")
+    new, n = rr.rewrite_playlist(nfc_line + "\n", "/lib/P", moved)
+    assert (new, n) == ("../T/y.flac\n", 1)
+
+
+def test_rewrite_preserves_crlf_bom_and_extinf():
+    moved = {"/lib/A/x.flac": "/lib/T/x.flac"}
+    text = "﻿#EXTM3U\r\n#EXTINF:194, A - x\r\n../A/x.flac\r\n"
+    new, n = rr.rewrite_playlist(text, "/lib/P", moved)
+    assert n == 1
+    assert new == "﻿#EXTM3U\r\n#EXTINF:194, A - x\r\n../T/x.flac\r\n"
+
+
+def test_rewrite_handles_bom_on_first_entry():
+    moved = {"/lib/A/x.flac": "/lib/T/x.flac"}
+    new, n = rr.rewrite_playlist("﻿../A/x.flac\r\n", "/lib/P", moved)
+    assert (new, n) == ("﻿../T/x.flac\r\n", 1)
+
+
+def test_rewrite_leaves_unrelated_entries():
+    moved = {"/lib/A/x.flac": "/lib/T/x.flac"}
+    text = "#EXTM3U\n\n../A/other.flac\n"
+    assert rr.rewrite_playlist(text, "/lib/P", moved) == (text, 0)
+
+
+def test_dead_entries_lists_missing_files(tmp_path):
+    (tmp_path / "here.flac").write_bytes(b"")
+    text = "#EXTM3U\nhere.flac\r\ngone.flac\r\n\n"
+    assert rr.dead_entries(text, str(tmp_path)) == ["gone.flac"]
+
+
+def test_find_playlists_sorted_and_skips_trash(tmp_path):
+    for rel in ["b/z.m3u", "a/y.m3u8", "a/n.txt", f"{rr.TRASH_DIR}/old.m3u"]:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+    found = rr.find_playlists(str(tmp_path))
+    assert found == [str(tmp_path / "a/y.m3u8"), str(tmp_path / "b/z.m3u")]
