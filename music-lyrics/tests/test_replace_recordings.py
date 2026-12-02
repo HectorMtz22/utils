@@ -1,3 +1,4 @@
+import pytest
 import os
 import unicodedata
 
@@ -344,3 +345,42 @@ def test_main_apply_quit_still_writes_report(tmp_path):
 def test_main_missing_dir_returns_1(tmp_path, capsys):
     assert rr.main(["--music-dir", str(tmp_path / "nope")]) == 1
     assert "✗ Music folder not found" in capsys.readouterr().out
+
+
+def test_move_to_trash_refuses_to_overwrite(tmp_path):
+    song = tmp_path / "Rec" / "a.flac"
+    song.parent.mkdir()
+    song.write_bytes(b"new")
+    (tmp_path / "Rec" / "a.lrc").write_text("lyrics")
+    old = tmp_path / rr.TRASH_DIR / "Rec" / "a.lrc"
+    old.parent.mkdir(parents=True)
+    old.write_text("old")
+    with pytest.raises(FileExistsError):
+        rr.move_to_trash(str(song), str(tmp_path))
+    assert song.read_bytes() == b"new" and old.read_text() == "old"
+    assert not (tmp_path / rr.TRASH_DIR / "Rec" / "a.flac").exists()
+
+
+def test_main_apply_continues_after_failed_move(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    make_flac(root / "Rec" / "b.flac", artist="A", title="U", isrc="X2", musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / "b.flac", vendor=TIDAL_VENDOR, artist="A", title="U",
+              isrc="X2", upc="u")
+    playlist.write_text("Rec/a.flac\nRec/b.flac\n", encoding="utf-8")
+    blocker = root / rr.TRASH_DIR / "Rec" / "a.flac"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("old")
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert os.path.exists(rec) and not (root / "Rec" / "b.flac").exists()
+    assert playlist.read_text() == "Rec/a.flac\nTidal/b.flac\n"
+    assert "✗ Could not move Rec/a.flac" in capsys.readouterr().out
+    report = next(blocker.parent.parent.glob("report-*.md")).read_text()
+    assert "## Kept — could not move\n- Rec/a.flac:" in report
+
+
+def test_main_preview_reports_playlist_changes(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    rr.main(["--music-dir", str(root)])
+    out = capsys.readouterr().out
+    assert "list.m3u: 1 line(s)" in out
+    assert playlist.read_text() == "Rec/a.flac\n" and not (root / "list.m3u.bak").exists()

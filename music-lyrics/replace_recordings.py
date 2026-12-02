@@ -165,11 +165,16 @@ def move_to_trash(path, root):
     """Move a file (and its sibling .lrc) into root/_replaced_recordings/, keeping its folders."""
     rel = os.path.relpath(path, root)
     dest = os.path.join(root, TRASH_DIR, rel)
+    lrc = os.path.splitext(path)[0] + ".lrc"
+    lrc_dest = os.path.splitext(dest)[0] + ".lrc"
+    has_lrc = os.path.exists(lrc)
+    for target in (dest, lrc_dest if has_lrc else None):
+        if target and os.path.lexists(target):
+            raise FileExistsError(f"already in trash: {os.path.relpath(target, root)}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     shutil.move(path, dest)
-    lrc = os.path.splitext(path)[0] + ".lrc"
-    if os.path.exists(lrc):
-        shutil.move(lrc, os.path.splitext(dest)[0] + ".lrc")
+    if has_lrc:
+        shutil.move(lrc, lrc_dest)
     return dest
 
 
@@ -223,7 +228,7 @@ def _section(title, lines):
     return [f"## {title}", *(lines or ["(none)"]), ""]
 
 
-def render_report(approved, declined, plan, playlist_changes, dead, root, applied):
+def render_report(approved, declined, plan, playlist_changes, dead, root, applied, failed=()):
     rel = lambda p: _rel(p, root)
     by_folder = {}
     for m in approved:
@@ -248,6 +253,8 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
     lines += _section("Kept — uncertain", [f"- {rel(t.path)}" for t in plan.uncertain])
     lines += _section("Kept — declined", [f"- {rel(m.recording.path)}" for m in declined])
+    lines += _section("Kept — could not move", [
+        f"- {rel(m.recording.path)}: {error}" for m, error in failed])
     lines += _section("Already broken playlist entries", [
         f"- {name}: {entry}" for name, entries in sorted(dead.items()) for entry in entries])
     return "\n".join(lines)
@@ -294,22 +301,45 @@ def _fix_playlists(playlists, moved, root):
     return changes
 
 
+def _move_all(approved, root):
+    done, failed = [], []
+    print(f"\nReplacing {len(approved)} recording(s)...")
+    for m in approved:
+        rel = os.path.relpath(m.recording.path, root)
+        try:
+            move_to_trash(m.recording.path, root)
+        except OSError as e:
+            print(f"  ✗ Could not move {rel}: {e}")
+            failed.append((m, str(e)))
+        else:
+            print(f"  ✓ {rel}")
+            done.append(m)
+    return done, failed
+
+
+def _preview_changes(playlists, matches):
+    moved = {m.recording.path: m.tidal.path for m in matches}
+    changes = {}
+    for p in playlists:
+        count = rewrite_playlist(_read(p), os.path.dirname(p), moved)[1]
+        if count:
+            changes[p] = count
+    return changes
+
+
 def _apply(root, plan, playlists, ask):
     approved, declined = confirm(plan, ask=ask, root=root)
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
-    moved = {}
-    print(f"\nReplacing {len(approved)} recording(s)...")
-    for m in approved:
-        move_to_trash(m.recording.path, root)
-        moved[m.recording.path] = m.tidal.path
-        print(f"  ✓ {os.path.relpath(m.recording.path, root)}")
+    done, failed = _move_all(approved, root)
+    moved = {m.recording.path: m.tidal.path for m in done}
     changes = _fix_playlists(playlists, moved, root)
-    report = render_report(approved, declined, plan, changes, dead, root, applied=True)
+    report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed)
     name = f"report-{datetime.now():%Y-%m-%d-%H%M}.md"
     path = os.path.join(root, TRASH_DIR, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     _write(path, report)
-    print(f"\n✓ Replaced {len(approved)}, kept {len(declined)} you declined, "
+    skipped = f", {len(failed)} could not be moved" if failed else ""
+    print(f"\n✓ Replaced {len(done)}, kept {len(declined)} you declined{skipped}, "
           f"updated {len(changes)} playlist(s).")
     print(f"→ Report: {path}")
     print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)} "
@@ -334,7 +364,7 @@ def main(argv=None, ask=input):
         return 0
     matches = plan.exact + plan.by_name
     print()
-    print(render_report(matches, [], plan, {}, _dead_by_playlist(playlists, root), root, applied=False))
+    print(render_report(matches, [], plan, _preview_changes(playlists, matches), _dead_by_playlist(playlists, root), root, applied=False))
     print(f"Nothing changed. Run again with --apply to replace {len(matches)} recordings.")
     return 0
 
