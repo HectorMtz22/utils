@@ -1,6 +1,9 @@
+import argparse
 import os
 import re
+import shutil
 import unicodedata
+from datetime import datetime
 from dataclasses import dataclass, field
 
 from mutagen.flac import FLAC
@@ -152,3 +155,189 @@ def find_playlists(root):
         dirnames[:] = [d for d in dirnames if d != TRASH_DIR]
         found += [os.path.join(dirpath, f) for f in filenames if f.lower().endswith((".m3u", ".m3u8"))]
     return sorted(found)
+
+
+AUDIO_EXTS = (".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac")
+PROMPT_HELP = "[y] yes  [n] no  [a] yes to all remaining  [q] stop, decline the rest: "
+
+
+def move_to_trash(path, root):
+    """Move a file (and its sibling .lrc) into root/_replaced_recordings/, keeping its folders."""
+    rel = os.path.relpath(path, root)
+    dest = os.path.join(root, TRASH_DIR, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.move(path, dest)
+    lrc = os.path.splitext(path)[0] + ".lrc"
+    if os.path.exists(lrc):
+        shutil.move(lrc, os.path.splitext(dest)[0] + ".lrc")
+    return dest
+
+
+def _mmss(seconds):
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+
+def _rel(path, root):
+    return os.path.relpath(path, root) if root else path
+
+
+def _prompts(plan, root):
+    """(text, matches) per question: one per recording folder, one per name match."""
+    folders = {}
+    for m in plan.exact:
+        folders.setdefault(os.path.dirname(m.recording.path), []).append(m)
+    for folder, matches in folders.items():
+        lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with an exact Tidal copy:"]
+        lines += [f"  {os.path.basename(m.recording.path)} -> {_rel(m.tidal.path, root)}" for m in matches]
+        yield "\n".join(lines), matches
+    for m in plan.by_name:
+        rec, tidal = m.recording, m.tidal
+        yield (f"\nSame name, no exact ID (check it is the same song):\n"
+               f"  recording: {_rel(rec.path, root)} ({_mmss(rec.duration)})\n"
+               f"  Tidal:     {_rel(tidal.path, root)} ({_mmss(tidal.duration)})"), [m]
+
+
+def confirm(plan, ask=input, root=""):
+    approved, declined = [], []
+    answer = ""
+    for text, matches in _prompts(plan, root):
+        if answer == "q":
+            declined += matches
+            continue
+        if answer != "a":
+            print(text)
+            answer = ""
+            while answer not in ("y", "n", "a", "q"):
+                answer = ask(PROMPT_HELP).strip().lower()
+        (approved if answer in ("y", "a") else declined).extend(matches)
+    return approved, declined
+
+
+def _audio_left(folder, gone):
+    gone = {os.path.basename(p) for p in gone}
+    names = os.listdir(folder) if os.path.isdir(folder) else []
+    return [n for n in names if n.lower().endswith(AUDIO_EXTS) and n not in gone]
+
+
+def _section(title, lines):
+    return [f"## {title}", *(lines or ["(none)"]), ""]
+
+
+def render_report(approved, declined, plan, playlist_changes, dead, root, applied):
+    rel = lambda p: _rel(p, root)
+    by_folder = {}
+    for m in approved:
+        by_folder.setdefault(os.path.dirname(m.recording.path), []).append(m.recording.path)
+    albums = [
+        f"- {rel(folder)}: {'partially' if _audio_left(folder, gone) else 'fully'} erased"
+        for folder, gone in sorted(by_folder.items())
+    ]
+    summary = [
+        f"- {'Replaced' if applied else 'Would replace'}: {len(approved)}",
+        f"- Kept, no Tidal copy: {len(plan.no_copy)}",
+        f"- Kept, uncertain: {len(plan.uncertain)}",
+        f"- Kept, declined: {len(declined)}",
+    ]
+    lines = [f"# Replace recordings report - {datetime.now():%Y-%m-%d %H:%M}", ""]
+    lines += _section("Summary", summary)
+    lines += _section("Erased songs", [
+        f"- {rel(m.recording.path)} -> {rel(m.tidal.path)} ({m.how})" for m in approved])
+    lines += _section("Albums affected", albums)
+    lines += _section("Playlists updated", [
+        f"- {rel(p)}: {n} line(s)" for p, n in sorted(playlist_changes.items())])
+    lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
+    lines += _section("Kept — uncertain", [f"- {rel(t.path)}" for t in plan.uncertain])
+    lines += _section("Kept — declined", [f"- {rel(m.recording.path)}" for m in declined])
+    lines += _section("Already broken playlist entries", [
+        f"- {name}: {entry}" for name, entries in sorted(dead.items()) for entry in entries])
+    return "\n".join(lines)
+
+
+def _read(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def _write(path, text):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def _print_header(root, plan, n_recordings):
+    print(f"Library: {root}")
+    print(f"  {n_recordings} recordings found")
+    print(f"  {len(plan.exact)} exact matches (same ISRC)")
+    print(f"  {len(plan.by_name)} name matches (same artist + title, you confirm each)")
+    print(f"  {len(plan.no_copy)} with no Tidal copy (kept)")
+    print(f"  {len(plan.uncertain)} uncertain (kept)")
+
+
+def _dead_by_playlist(playlists, root):
+    dead = {}
+    for p in playlists:
+        found = dead_entries(_read(p), os.path.dirname(p))
+        if found:
+            dead[os.path.relpath(p, root)] = found
+    return dead
+
+
+def _fix_playlists(playlists, moved, root):
+    changes = {}
+    for p in playlists:
+        text = _read(p)
+        new, count = rewrite_playlist(text, os.path.dirname(p), moved)
+        if count:
+            if not os.path.exists(p + ".bak"):
+                _write(p + ".bak", text)
+            _write(p, new)
+            changes[p] = count
+    return changes
+
+
+def _apply(root, plan, playlists, ask):
+    approved, declined = confirm(plan, ask=ask, root=root)
+    dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
+    moved = {}
+    print(f"\nReplacing {len(approved)} recording(s)...")
+    for m in approved:
+        move_to_trash(m.recording.path, root)
+        moved[m.recording.path] = m.tidal.path
+        print(f"  ✓ {os.path.relpath(m.recording.path, root)}")
+    changes = _fix_playlists(playlists, moved, root)
+    report = render_report(approved, declined, plan, changes, dead, root, applied=True)
+    name = f"report-{datetime.now():%Y-%m-%d-%H%M}.md"
+    path = os.path.join(root, TRASH_DIR, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _write(path, report)
+    print(f"\n✓ Replaced {len(approved)}, kept {len(declined)} you declined, "
+          f"updated {len(changes)} playlist(s).")
+    print(f"→ Report: {path}")
+    print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)} "
+          f"and restore the playlists from their .bak files.")
+
+
+def main(argv=None, ask=input):
+    parser = argparse.ArgumentParser(description="Replace Audacity recordings with Tidal copies.")
+    parser.add_argument("--apply", action="store_true", help="really move files and fix playlists")
+    parser.add_argument("--music-dir", default=MUSIC_DIR)
+    args = parser.parse_args(argv)
+    root = os.path.abspath(args.music_dir)
+    if not os.path.isdir(root):
+        print(f"✗ Music folder not found: {root}")
+        return 1
+    tracks = scan_library(root)
+    plan = build_plan(tracks)
+    _print_header(root, plan, sum(t.kind == "recording" for t in tracks))
+    playlists = find_playlists(root)
+    if args.apply:
+        _apply(root, plan, playlists, ask)
+        return 0
+    matches = plan.exact + plan.by_name
+    print()
+    print(render_report(matches, [], plan, {}, _dead_by_playlist(playlists, root), root, applied=False))
+    print(f"Nothing changed. Run again with --apply to replace {len(matches)} recordings.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,3 +1,4 @@
+import os
 import unicodedata
 
 import replace_recordings as rr
@@ -208,3 +209,138 @@ def test_find_playlists_sorted_and_skips_trash(tmp_path):
         p.write_text("")
     found = rr.find_playlists(str(tmp_path))
     assert found == [str(tmp_path / "a/y.m3u8"), str(tmp_path / "b/z.m3u")]
+
+
+# ---------------------------------------------------------------------------
+# Task 4: trash, confirm, report, main
+# ---------------------------------------------------------------------------
+
+def _rec(path, title="Song", album="Alb", isrc="", duration=60.0):
+    return rr.Track(str(path), "recording", isrc, "Artist", title, album, duration)
+
+
+def _tidal(path, title="Song", album="Alb", isrc="", duration=60.0):
+    return rr.Track(str(path), "tidal", isrc, "Artist", title, album, duration)
+
+
+def _answers(*replies):
+    it = iter(replies)
+    return lambda prompt="": next(it)
+
+
+def _match(root, folder, name, how="isrc"):
+    return rr.Match(_rec(root / folder / name), _tidal(root / "Tidal" / name), how)
+
+
+def test_move_to_trash_moves_audio_and_lrc(tmp_path):
+    song = tmp_path / "Rec" / "a.flac"
+    song.parent.mkdir()
+    song.write_bytes(b"x")
+    (tmp_path / "Rec" / "a.lrc").write_text("lyrics")
+    new = rr.move_to_trash(str(song), str(tmp_path))
+    assert new == str(tmp_path / rr.TRASH_DIR / "Rec" / "a.flac")
+    assert not song.exists() and not (tmp_path / "Rec" / "a.lrc").exists()
+    assert (tmp_path / rr.TRASH_DIR / "Rec" / "a.lrc").read_text() == "lyrics"
+
+
+def test_confirm_folder_prompt_yes_approves_all_in_folder(tmp_path):
+    plan = rr.Plan(exact=[_match(tmp_path, "Rec", "a.flac"), _match(tmp_path, "Rec", "b.flac")])
+    approved, declined = rr.confirm(plan, ask=_answers("y"))
+    assert len(approved) == 2 and declined == []
+
+
+def test_confirm_name_match_no_declines(tmp_path):
+    plan = rr.Plan(by_name=[_match(tmp_path, "Rec", "a.flac", "name")])
+    approved, declined = rr.confirm(plan, ask=_answers("n"))
+    assert approved == [] and len(declined) == 1
+
+
+def test_confirm_reasks_on_invalid_answer(tmp_path):
+    plan = rr.Plan(by_name=[_match(tmp_path, "Rec", "a.flac", "name")])
+    approved, _ = rr.confirm(plan, ask=_answers("", "maybe", "y"))
+    assert len(approved) == 1
+
+
+def test_confirm_all_approves_rest(tmp_path):
+    plan = rr.Plan(
+        exact=[_match(tmp_path, "Rec1", "a.flac"), _match(tmp_path, "Rec2", "b.flac")],
+        by_name=[_match(tmp_path, "Rec3", "c.flac", "name")],
+    )
+    approved, declined = rr.confirm(plan, ask=_answers("n", "a"))
+    assert [m.recording.path for m in approved] == [
+        str(tmp_path / "Rec2" / "b.flac"), str(tmp_path / "Rec3" / "c.flac")]
+    assert len(declined) == 1
+
+
+def test_confirm_quit_declines_rest(tmp_path):
+    plan = rr.Plan(
+        exact=[_match(tmp_path, "Rec1", "a.flac"), _match(tmp_path, "Rec2", "b.flac")],
+        by_name=[_match(tmp_path, "Rec3", "c.flac", "name")],
+    )
+    approved, declined = rr.confirm(plan, ask=_answers("y", "q"))
+    assert len(approved) == 1 and len(declined) == 2
+
+
+def test_render_report_sections_and_partial_album(tmp_path):
+    (tmp_path / "Full").mkdir()
+    (tmp_path / "Part").mkdir()
+    (tmp_path / "Part" / "other.flac").write_bytes(b"x")
+    m1, m2 = _match(tmp_path, "Full", "a.flac"), _match(tmp_path, "Part", "b.flac")
+    left = _rec(tmp_path / "Left" / "c.flac")
+    plan = rr.Plan(exact=[m1, m2], no_copy=[left])
+    report = rr.render_report(
+        [m1, m2], [], plan, {str(tmp_path / "x.m3u"): 2},
+        {"x.m3u": ["gone.flac"]}, str(tmp_path), applied=True)
+    for heading in ("Summary", "Erased songs", "Albums affected", "Playlists updated",
+                    "Kept — no Tidal copy", "Kept — uncertain", "Kept — declined",
+                    "Already broken playlist entries"):
+        assert f"## {heading}" in report
+    assert "Full" in report and "fully" in report and "partially" in report
+    assert "Left/c.flac" in report and "gone.flac" in report
+    assert str(tmp_path) not in report
+
+
+def _library(tmp_path):
+    root = tmp_path / "lib"
+    (root / "Rec").mkdir(parents=True)
+    (root / "Tidal").mkdir()
+    rec = make_flac(root / "Rec" / "a.flac", artist="A", title="T", isrc="X1",
+                    musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / "a.flac", vendor=TIDAL_VENDOR, artist="A", title="T",
+              isrc="X1", upc="u")
+    playlist = root / "list.m3u"
+    playlist.write_text("Rec/a.flac\n", encoding="utf-8")
+    return root, rec, playlist
+
+
+def test_main_preview_changes_nothing(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--music-dir", str(root)], ask=_answers()) == 0
+    out = capsys.readouterr().out
+    assert "--apply" in out and "Nothing changed" in out
+    assert os.path.exists(rec) and playlist.read_text() == "Rec/a.flac\n"
+    assert not (root / rr.TRASH_DIR).exists()
+
+
+def test_main_apply_end_to_end(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    trash = root / rr.TRASH_DIR
+    assert (trash / "Rec" / "a.flac").exists() and not os.path.exists(rec)
+    assert playlist.read_text() == "Tidal/a.flac\n"
+    assert (root / "list.m3u.bak").read_text() == "Rec/a.flac\n"
+    reports = list(trash.glob("report-*.md"))
+    assert len(reports) == 1
+    assert str(reports[0]) in capsys.readouterr().out
+
+
+def test_main_apply_quit_still_writes_report(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "q") == 0
+    assert os.path.exists(rec) and playlist.read_text() == "Rec/a.flac\n"
+    assert len(list((root / rr.TRASH_DIR).glob("report-*.md"))) == 1
+
+
+def test_main_missing_dir_returns_1(tmp_path, capsys):
+    assert rr.main(["--music-dir", str(tmp_path / "nope")]) == 1
+    assert "✗ Music folder not found" in capsys.readouterr().out
