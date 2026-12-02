@@ -464,18 +464,21 @@ def test_main_preview_singular_recording(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------------------
-# --all-recordings: matches are still replaced, the rest are removed
+# --all-recordings: exact ISRC matches are replaced, every other recording is removed
 # ---------------------------------------------------------------------------
 
-def test_build_plan_all_recordings_keeps_matches_and_removes_the_rest():
+def test_build_plan_all_recordings_replaces_isrc_matches_and_removes_the_rest():
     rec = _rec("/m/Rec/a.flac", isrc="X1")
-    lone = _rec("/m/Rec/b.flac", title="Other")
+    same_name = _rec("/m/Rec/b.flac", title="Named")
+    lone = _rec("/m/Rec/c.flac", title="Other")
     tidal = _tidal("/m/Tidal/a.flac", isrc="X1")
-    plan = rr.build_plan([rec, lone, tidal], all_recordings=True)
+    named_tidal = _tidal("/m/Tidal/b.flac", title="Named")
+    plan = rr.build_plan([rec, same_name, lone, tidal, named_tidal], all_recordings=True)
     assert plan.all_recordings
     assert [(m.recording, m.tidal) for m in plan.exact] == [(rec, tidal)]
-    assert [(m.recording, m.tidal, m.how) for m in plan.remove] == [(lone, None, "remove")]
-    assert plan.no_copy == []
+    assert [(m.recording, m.tidal, m.how) for m in plan.remove] == [
+        (same_name, None, "remove"), (lone, None, "remove")]
+    assert plan.by_name == [] and plan.no_copy == []
 
 
 def test_build_plan_default_removes_nothing():
@@ -518,7 +521,8 @@ def test_main_all_recordings_preview(tmp_path, capsys):
     root, rec, solo, playlist, solo_list = _mixed_library(tmp_path)
     assert rr.main(["--all-recordings", "--music-dir", str(root)], ask=_answers()) == 0
     out = capsys.readouterr().out
-    assert "1 with no Tidal copy (removed)" in out
+    assert "1 with no exact Tidal match (removed)" in out
+    assert "name matches" not in out
     assert "# Replace and remove recordings report" in out
     assert "- Would replace: 1\n- Would remove: 1\n" in out
     assert "## Playlists with removed songs" in out and "solo.m3u: 1 line(s)" in out
@@ -536,7 +540,7 @@ def test_main_all_recordings_apply_repoints_matches_and_removes_the_rest(tmp_pat
     assert solo_list.read_text() == "Rec/b.flac\n" and not (root / "solo.m3u.bak").exists()
     report = next(trash.glob("report-*.md")).read_text()
     assert "- Replaced: 1\n- Removed: 1\n" in report
-    assert "Rec/b.flac (removed, no Tidal copy)" in report
+    assert "Rec/b.flac (removed, no exact Tidal match)" in report
     assert "## Playlists with removed songs" in report and "solo.m3u: 1 line(s)" in report
     out = capsys.readouterr().out
     assert "✓ Replaced 1, removed 1," in out and "1 playlist(s) now point at removed songs" in out
@@ -556,7 +560,7 @@ def test_main_all_recordings_only_removals_no_bak_or_lyrics_hint(tmp_path, capsy
 def test_main_all_recordings_empty_library_keeps_remove_wording(tmp_path, capsys):
     assert rr.main(["--all-recordings", "--music-dir", str(tmp_path)], ask=_answers()) == 0
     out = capsys.readouterr().out
-    assert "0 with no Tidal copy (removed)" in out
+    assert "0 with no exact Tidal match (removed)" in out
     assert "--apply to replace 0 and remove 0 recording(s)." in out
 
 
@@ -573,7 +577,7 @@ def test_confirm_exact_help_mentions_removals_only_when_there_are_some(tmp_path)
     removal = rr.Match(_rec(tmp_path / "Rec" / "b.flac"), None, "remove")
     rr.confirm(rr.Plan(exact=[_match(tmp_path, "Rec", "a.flac")], remove=[removal]), ask=ask)
     rr.confirm(rr.Plan(exact=[_match(tmp_path, "Rec", "a.flac")]), ask=ask)
-    assert "folders to remove" in prompts[0]
+    assert "folders to remove are still asked" in prompts[0] and "name" not in prompts[0]
     assert "folders to remove" not in prompts[2]
 
 
@@ -583,3 +587,16 @@ def test_render_report_all_recordings_hides_kept_no_copy(tmp_path):
     assert "no Tidal copy" not in report
     default = rr.render_report([], [], rr.Plan(), {}, {}, str(tmp_path), applied=False)
     assert "- Kept, no Tidal copy: 0" in default and "## Kept — no Tidal copy" in default
+
+
+def test_main_all_recordings_removes_name_match_without_asking(tmp_path):
+    root = tmp_path / "lib"
+    (root / "Rec").mkdir(parents=True)
+    (root / "Tidal").mkdir()
+    make_flac(root / "Rec" / "a.flac", artist="A", title="T", musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / "a.flac", vendor=TIDAL_VENDOR, artist="A", title="T", upc="u")
+    prompts = []
+    ask = lambda prompt="": prompts.append(prompt) or "y"
+    assert rr.main(["--all-recordings", "--apply", "--music-dir", str(root)], ask=ask) == 0
+    assert len(prompts) == 1 and "name" not in prompts[0]
+    assert (root / rr.TRASH_DIR / "Rec" / "a.flac").exists()

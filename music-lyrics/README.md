@@ -43,12 +43,12 @@ fixed and the report is still written.
 The `.lrc` moves with its recording, so the Tidal copy may lack lyrics: run
 `uv run python lyrics_on_nas.py` afterwards to fetch them.
 
-**Also remove recordings with no Tidal copy:** add `--all-recordings`. Matches
-are still replaced exactly as above (playlists repointed); the recordings left
-with no Tidal copy are moved to `_replaced_recordings/` too, after you confirm
-each folder. Their playlist entries can't be repointed, so they will be
-broken: the preview and the report list them under "Playlists with removed
-songs". A name match you decline is kept, not removed.
+**Remove every recording:** add `--all-recordings`. There is no name matching
+and no per-song question. Recordings with an exact ISRC match are replaced as
+above (playlists repointed). Every other recording is moved to
+`_replaced_recordings/` as well, after you confirm each folder. Their playlist
+entries can't be repointed, so they will be broken: the preview and the report
+list them under "Playlists with removed songs".
 
 ```bash
 uv run python replace_recordings.py --all-recordings            # preview

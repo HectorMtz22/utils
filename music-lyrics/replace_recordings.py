@@ -76,7 +76,7 @@ class Plan:
     by_name: list = field(default_factory=list)
     no_copy: list = field(default_factory=list)
     uncertain: list = field(default_factory=list)
-    remove: list = field(default_factory=list)  # --all-recordings: recordings with no Tidal copy
+    remove: list = field(default_factory=list)  # --all-recordings: recordings with no ISRC match
     all_recordings: bool = False
 
 
@@ -107,14 +107,13 @@ def build_plan(tracks, all_recordings=False):
         tidal = by_isrc.get(rec.isrc.upper()) if rec.isrc else None
         if tidal:
             plan.exact.append(Match(rec, tidal, "isrc"))
+        elif all_recordings:  # no name matching: anything without an exact match goes
+            plan.remove.append(Match(rec, None, "remove"))
         elif name_key(rec) and name_key(rec) in by_key:
             closest = min(by_key[name_key(rec)], key=lambda t: abs(t.duration - rec.duration))
             plan.by_name.append(Match(rec, closest, "name"))
         else:
             plan.no_copy.append(rec)
-    if all_recordings:
-        plan.remove = [Match(t, None, "remove") for t in plan.no_copy]
-        plan.no_copy = []
     return plan
 
 
@@ -181,8 +180,8 @@ PROMPT_HELP = {
             "one by one)  [q] stop, decline the rest: ",
     "name": "[y] yes  [n] no  [a] yes to all remaining name matches  [q] stop, decline the rest: ",
     "remove": "[y] yes  [n] no  [a] yes to all remaining folders  [q] stop, decline the rest: ",
-    "isrc+remove": "[y] yes  [n] no  [a] yes to all remaining folders (folders to remove and name "
-                   "matches are still asked)  [q] stop, decline the rest: ",
+    "isrc+remove": "[y] yes  [n] no  [a] yes to all remaining folders (folders to remove are "
+                   "still asked)  [q] stop, decline the rest: ",
 }
 
 
@@ -222,7 +221,7 @@ def _prompts(plan, root):
         folders.setdefault((m.how, os.path.dirname(m.recording.path)), []).append(m)
     for (how, folder), matches in folders.items():
         if how == "remove":
-            lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with no Tidal copy, to remove:"]
+            lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with no exact Tidal match, to remove:"]
             lines += [f"  {os.path.basename(m.recording.path)}" for m in matches]
         else:
             lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with an exact Tidal copy:"]
@@ -291,7 +290,7 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     lines += _section("Summary", summary)
     lines += _section("Erased songs", [
         f"- {rel(m.recording.path)} -> {rel(m.tidal.path)} ({m.how})" if m.tidal
-        else f"- {rel(m.recording.path)} (removed, no Tidal copy)" for m in approved])
+        else f"- {rel(m.recording.path)} (removed, no exact Tidal match)" for m in approved])
     lines += _section("Albums affected", albums)
     lines += _section("Playlists updated", [
         f"- {rel(p)}: {n} line(s)" for p, n in sorted(playlist_changes.items())])
@@ -323,10 +322,10 @@ def _print_header(root, plan, n_recordings):
     print(f"Library: {root}")
     print(f"  {_plural(n_recordings, 'recording')} found")
     print(f"  {len(plan.exact)} exact matches (same ISRC)")
-    print(f"  {len(plan.by_name)} name matches (same artist + title, you confirm each)")
     if plan.all_recordings:
-        print(f"  {len(plan.remove)} with no Tidal copy (removed)")
+        print(f"  {len(plan.remove)} with no exact Tidal match (removed)")
     else:
+        print(f"  {len(plan.by_name)} name matches (same artist + title, you confirm each)")
         print(f"  {len(plan.no_copy)} with no Tidal copy (kept)")
     print(f"  {len(plan.uncertain)} uncertain (kept)")
 
@@ -423,7 +422,7 @@ def main(argv=None, ask=input):
     parser = argparse.ArgumentParser(description="Replace Audacity recordings with Tidal copies.")
     parser.add_argument("--apply", action="store_true", help="really move files and fix playlists")
     parser.add_argument("--all-recordings", action="store_true",
-                        help="also remove recordings that have no Tidal copy (matches are still replaced)")
+                        help="remove every recording; only exact ISRC matches are replaced (no name matching)")
     parser.add_argument("--music-dir", default=MUSIC_DIR)
     args = parser.parse_args(argv)
     root = os.path.abspath(args.music_dir)
