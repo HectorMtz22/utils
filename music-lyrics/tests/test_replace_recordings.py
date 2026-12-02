@@ -58,3 +58,73 @@ def test_scan_skips_trash_dir(tmp_path):
     make_flac(trash / "old.flac", musicbrainz_trackid="m")
     tracks = rr.scan_library(str(tmp_path))
     assert [t.path for t in tracks] == [str(tmp_path / "a.flac"), str(tmp_path / "b.flac")]
+
+
+# ---------------------------------------------------------------------------
+# normalize / build_plan
+# ---------------------------------------------------------------------------
+
+def rec(path, **kw):
+    return rr.Track(path=path, kind="recording", **kw)
+
+
+def tidal(path, **kw):
+    return rr.Track(path=path, kind="tidal", **kw)
+
+
+def test_normalize_strips_brackets_accents_punctuation():
+    assert rr.normalize("Do I Wanna Know? (Live)") == "doiwannaknow"
+    assert rr.normalize("Devuélveme") == "devuelveme"
+
+
+def test_build_plan_isrc_match_is_exact():
+    r = rec("r.flac", isrc="US123", artist="A", title="X")
+    t = tidal("t.flac", isrc="US123", artist="B", title="Y")
+    plan = rr.build_plan([r, t])
+    assert plan.exact == [rr.Match(r, t, "isrc")]
+    assert plan.by_name == [] and plan.no_copy == []
+
+
+def test_build_plan_isrc_case_insensitive():
+    r = rec("r.flac", isrc="us123")
+    t = tidal("t.flac", isrc="US123")
+    assert rr.build_plan([r, t]).exact == [rr.Match(r, t, "isrc")]
+
+
+def test_build_plan_name_match_when_no_isrc():
+    r = rec("r.flac", artist="Arctic Monkeys & Co", title="Do I Wanna Know? (Live)")
+    t = tidal("t.flac", artist="Arctic Monkeys", title="Do I Wanna Know?")
+    assert rr.build_plan([r, t]).by_name == [rr.Match(r, t, "name")]
+
+
+def test_build_plan_name_falls_back_when_isrc_unmatched():
+    r = rec("r.flac", isrc="AAA", artist="A", title="X")
+    t = tidal("t.flac", isrc="BBB", artist="A", title="X")
+    assert rr.build_plan([r, t]).by_name == [rr.Match(r, t, "name")]
+
+
+def test_build_plan_name_prefers_closest_duration():
+    r = rec("r.flac", artist="A", title="X", duration=200.0)
+    far = tidal("a.flac", artist="A", title="X", duration=260.0)
+    near = tidal("b.flac", artist="A", title="X", duration=201.0)
+    assert rr.build_plan([r, far, near]).by_name[0].tidal is near
+
+
+def test_build_plan_duplicate_isrc_picks_first_sorted_path():
+    r = rec("r.flac", isrc="US1")
+    t1 = tidal("a/t.flac", isrc="US1")
+    t2 = tidal("b/t.flac", isrc="US1")
+    assert rr.build_plan([r, t2, t1]).exact[0].tidal is t1
+
+
+def test_build_plan_unmatched_goes_to_no_copy():
+    r = rec("r.flac", artist="A", title="X")
+    t = tidal("t.flac", artist="A", title="Other")
+    assert rr.build_plan([r, t]).no_copy == [r]
+
+
+def test_build_plan_collects_uncertain():
+    u = rr.Track(path="u.flac", kind="uncertain")
+    o = rr.Track(path="o.flac", kind="other")
+    plan = rr.build_plan([u, o])
+    assert plan.uncertain == [u] and plan.no_copy == []

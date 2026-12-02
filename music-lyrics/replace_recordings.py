@@ -1,5 +1,7 @@
 import os
-from dataclasses import dataclass
+import re
+import unicodedata
+from dataclasses import dataclass, field
 
 from mutagen.flac import FLAC
 
@@ -56,3 +58,51 @@ def scan_library(root):
         dirnames[:] = [d for d in dirnames if d != TRASH_DIR]
         paths += [os.path.join(dirpath, f) for f in filenames if f.lower().endswith(".flac")]
     return [read_track(p) for p in sorted(paths)]
+
+
+@dataclass
+class Match:
+    recording: Track
+    tidal: Track
+    how: str  # "isrc" | "name"
+
+
+@dataclass
+class Plan:
+    exact: list = field(default_factory=list)
+    by_name: list = field(default_factory=list)
+    no_copy: list = field(default_factory=list)
+    uncertain: list = field(default_factory=list)
+
+
+def normalize(text):
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    text = re.sub(r"\(.*?\)|\[.*?\]", "", text)
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def name_key(track):
+    first_artist = re.split(r",|;|&| feat", track.artist, maxsplit=1)[0]
+    return normalize(first_artist) + "|" + normalize(track.title)
+
+
+def build_plan(tracks):
+    plan = Plan(uncertain=[t for t in tracks if t.kind == "uncertain"])
+    candidates = sorted((t for t in tracks if t.kind == "tidal"), key=lambda t: t.path)
+    by_isrc = {}
+    by_key = {}
+    for t in candidates:
+        if t.isrc:
+            by_isrc.setdefault(t.isrc.upper(), t)
+        by_key.setdefault(name_key(t), []).append(t)
+    for rec in (t for t in tracks if t.kind == "recording"):
+        tidal = by_isrc.get(rec.isrc.upper()) if rec.isrc else None
+        if tidal:
+            plan.exact.append(Match(rec, tidal, "isrc"))
+        elif name_key(rec) in by_key:
+            closest = min(by_key[name_key(rec)], key=lambda t: abs(t.duration - rec.duration))
+            plan.by_name.append(Match(rec, closest, "name"))
+        else:
+            plan.no_copy.append(rec)
+    return plan
