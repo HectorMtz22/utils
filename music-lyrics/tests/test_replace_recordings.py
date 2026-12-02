@@ -461,3 +461,48 @@ def test_main_preview_singular_recording(tmp_path, capsys):
     rr.main(["--music-dir", str(root)])
     out = capsys.readouterr().out
     assert "1 recording found" in out and "replace 1 recording." in out
+
+
+# ---------------------------------------------------------------------------
+# --all-recordings: list every recording, no Tidal check
+# ---------------------------------------------------------------------------
+
+def test_build_plan_all_recordings_skips_matching():
+    rec = _rec("/m/Rec/a.flac", isrc="X1")
+    lone = _rec("/m/Rec/b.flac", title="Other")
+    plan = rr.build_plan([rec, lone, _tidal("/m/Tidal/a.flac", isrc="X1")], all_recordings=True)
+    assert [(m.recording, m.tidal, m.how) for m in plan.remove] == [
+        (rec, None, "remove"), (lone, None, "remove")]
+    assert plan.exact == plan.by_name == plan.no_copy == []
+
+
+def test_confirm_remove_asks_per_folder(tmp_path):
+    plan = rr.Plan(remove=[rr.Match(_rec(tmp_path / "A" / "a.flac"), None, "remove"),
+                           rr.Match(_rec(tmp_path / "A" / "b.flac"), None, "remove"),
+                           rr.Match(_rec(tmp_path / "B" / "c.flac"), None, "remove")])
+    approved, declined = rr.confirm(plan, ask=_answers("y", "n"))
+    assert len(approved) == 2 and len(declined) == 1
+
+
+def test_main_all_recordings_preview_lists_recordings(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--all-recordings", "--music-dir", str(root)], ask=_answers()) == 0
+    out = capsys.readouterr().out
+    assert "Rec/a.flac" in out and "Would remove: 1" in out
+    assert "--apply to remove 1 recording." in out
+    assert os.path.exists(rec) and not (root / rr.TRASH_DIR).exists()
+
+
+def test_main_all_recordings_apply_moves_and_leaves_playlists(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    make_flac(root / "Rec" / "b.flac", artist="B", title="Solo", musicbrainz_trackid="mb2")
+    args = ["--all-recordings", "--apply", "--music-dir", str(root)]
+    assert rr.main(args, ask=lambda p="": "y") == 0
+    trash = root / rr.TRASH_DIR
+    assert (trash / "Rec" / "a.flac").exists() and (trash / "Rec" / "b.flac").exists()
+    assert (root / "Tidal" / "a.flac").exists()
+    assert playlist.read_text() == "Rec/a.flac\n"
+    report = next(trash.glob("report-*.md")).read_text()
+    assert "Rec/b.flac" in report and "Removed: 2" in report
+    out = capsys.readouterr().out
+    assert "✓ Removed 2" in out and "lyrics_on_nas" not in out
