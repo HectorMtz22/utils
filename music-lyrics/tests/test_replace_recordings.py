@@ -464,16 +464,23 @@ def test_main_preview_singular_recording(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------------------
-# --all-recordings: list every recording, no Tidal check
+# --all-recordings: matches are still replaced, the rest are removed
 # ---------------------------------------------------------------------------
 
-def test_build_plan_all_recordings_skips_matching():
+def test_build_plan_all_recordings_keeps_matches_and_removes_the_rest():
     rec = _rec("/m/Rec/a.flac", isrc="X1")
     lone = _rec("/m/Rec/b.flac", title="Other")
-    plan = rr.build_plan([rec, lone, _tidal("/m/Tidal/a.flac", isrc="X1")], all_recordings=True)
-    assert [(m.recording, m.tidal, m.how) for m in plan.remove] == [
-        (rec, None, "remove"), (lone, None, "remove")]
-    assert plan.exact == plan.by_name == plan.no_copy == []
+    tidal = _tidal("/m/Tidal/a.flac", isrc="X1")
+    plan = rr.build_plan([rec, lone, tidal], all_recordings=True)
+    assert plan.all_recordings
+    assert [(m.recording, m.tidal) for m in plan.exact] == [(rec, tidal)]
+    assert [(m.recording, m.tidal, m.how) for m in plan.remove] == [(lone, None, "remove")]
+    assert plan.no_copy == []
+
+
+def test_build_plan_default_removes_nothing():
+    plan = rr.build_plan([_rec("/m/Rec/b.flac")])
+    assert not plan.all_recordings and plan.remove == [] and len(plan.no_copy) == 1
 
 
 def test_confirm_remove_asks_per_folder(tmp_path):
@@ -484,25 +491,77 @@ def test_confirm_remove_asks_per_folder(tmp_path):
     assert len(approved) == 2 and len(declined) == 1
 
 
-def test_main_all_recordings_preview_lists_recordings(tmp_path, capsys):
+def test_confirm_all_in_exact_section_still_asks_removals(tmp_path):
+    plan = rr.Plan(exact=[_match(tmp_path, "Rec", "a.flac")],
+                   remove=[rr.Match(_rec(tmp_path / "Rec" / "b.flac"), None, "remove")])
+    approved, declined = rr.confirm(plan, ask=_answers("a", "n"))
+    assert [m.how for m in approved] == ["isrc"] and [m.how for m in declined] == ["remove"]
+
+
+def test_broken_by_removal_counts_entries_per_playlist(tmp_path):
+    (tmp_path / "a.m3u").write_text("#EXTM3U\nRec/b.flac\nRec/c.flac\n", encoding="utf-8")
+    (tmp_path / "b.m3u").write_text("Rec/c.flac\n", encoding="utf-8")
+    playlists = [str(tmp_path / "a.m3u"), str(tmp_path / "b.m3u")]
+    found = rr.broken_by_removal(playlists, [str(tmp_path / "Rec" / "b.flac")])
+    assert found == {str(tmp_path / "a.m3u"): 1}
+
+
+def _mixed_library(tmp_path):
     root, rec, playlist = _library(tmp_path)
+    solo = make_flac(root / "Rec" / "b.flac", artist="B", title="Solo", musicbrainz_trackid="mb2")
+    solo_list = root / "solo.m3u"
+    solo_list.write_text("Rec/b.flac\n", encoding="utf-8")
+    return root, rec, solo, playlist, solo_list
+
+
+def test_main_all_recordings_preview(tmp_path, capsys):
+    root, rec, solo, playlist, solo_list = _mixed_library(tmp_path)
     assert rr.main(["--all-recordings", "--music-dir", str(root)], ask=_answers()) == 0
     out = capsys.readouterr().out
-    assert "Rec/a.flac" in out and "Would remove: 1" in out
-    assert "--apply to remove 1 recording." in out
-    assert os.path.exists(rec) and not (root / rr.TRASH_DIR).exists()
+    assert "1 with no Tidal copy (removed)" in out
+    assert "# Replace and remove recordings report" in out
+    assert "- Would replace: 1\n- Would remove: 1\n" in out
+    assert "## Playlists with removed songs" in out and "solo.m3u: 1 line(s)" in out
+    assert "--apply to replace 1 and remove 1 recording(s)." in out
+    assert os.path.exists(rec) and os.path.exists(solo) and not (root / rr.TRASH_DIR).exists()
 
 
-def test_main_all_recordings_apply_moves_and_leaves_playlists(tmp_path, capsys):
-    root, rec, playlist = _library(tmp_path)
-    make_flac(root / "Rec" / "b.flac", artist="B", title="Solo", musicbrainz_trackid="mb2")
+def test_main_all_recordings_apply_repoints_matches_and_removes_the_rest(tmp_path, capsys):
+    root, rec, solo, playlist, solo_list = _mixed_library(tmp_path)
     args = ["--all-recordings", "--apply", "--music-dir", str(root)]
     assert rr.main(args, ask=lambda p="": "y") == 0
     trash = root / rr.TRASH_DIR
     assert (trash / "Rec" / "a.flac").exists() and (trash / "Rec" / "b.flac").exists()
-    assert (root / "Tidal" / "a.flac").exists()
-    assert playlist.read_text() == "Rec/a.flac\n"
+    assert playlist.read_text() == "Tidal/a.flac\n"
+    assert solo_list.read_text() == "Rec/b.flac\n" and not (root / "solo.m3u.bak").exists()
     report = next(trash.glob("report-*.md")).read_text()
-    assert "Rec/b.flac" in report and "Removed: 2" in report
+    assert "- Replaced: 1\n- Removed: 1\n" in report
+    assert "Rec/b.flac (removed, no Tidal copy)" in report
+    assert "## Playlists with removed songs" in report and "solo.m3u: 1 line(s)" in report
     out = capsys.readouterr().out
-    assert "✓ Removed 2" in out and "lyrics_on_nas" not in out
+    assert "✓ Replaced 1, removed 1," in out and "1 playlist(s) now point at removed songs" in out
+
+
+def test_main_all_recordings_only_removals_no_bak_or_lyrics_hint(tmp_path, capsys):
+    root = tmp_path / "lib"
+    (root / "Rec").mkdir(parents=True)
+    make_flac(root / "Rec" / "b.flac", artist="B", title="Solo", musicbrainz_trackid="mb2")
+    args = ["--all-recordings", "--apply", "--music-dir", str(root)]
+    assert rr.main(args, ask=lambda p="": "y") == 0
+    out = capsys.readouterr().out
+    assert "✓ Replaced 0, removed 1," in out
+    assert ".bak" not in out and "lyrics_on_nas" not in out
+
+
+def test_main_all_recordings_empty_library_keeps_remove_wording(tmp_path, capsys):
+    assert rr.main(["--all-recordings", "--music-dir", str(tmp_path)], ask=_answers()) == 0
+    out = capsys.readouterr().out
+    assert "0 with no Tidal copy (removed)" in out
+    assert "--apply to replace 0 and remove 0 recording(s)." in out
+
+
+def test_main_default_apply_still_mentions_bak_and_lyrics(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    out = capsys.readouterr().out
+    assert "✓ Replaced 1" in out and ".bak" in out and "lyrics_on_nas" in out
