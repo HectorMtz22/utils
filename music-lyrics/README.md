@@ -43,6 +43,19 @@ fixed and the report is still written.
 The `.lrc` moves with its recording, so the Tidal copy may lack lyrics: run
 `uv run python lyrics_on_nas.py` afterwards to fetch them.
 
+**Remove every recording:** add `--all-recordings`. There is no name matching
+and no per-song question. Recordings with an exact ISRC match are replaced as
+above (playlists repointed). Every other recording is moved to
+`_replaced_recordings/` as well, after you confirm each folder. Their playlist
+entries can't be repointed, so they will be broken: the preview and the report
+list them under "Playlists with removed songs". A playlist left with nothing
+but removed recordings is deleted (moved to `_replaced_recordings/` too).
+
+```bash
+uv run python replace_recordings.py --all-recordings            # preview
+uv run python replace_recordings.py --all-recordings --apply    # asks, then replaces and removes
+```
+
 **Undo:** move the files back from `_replaced_recordings/` to the same relative
 path in the library, and copy each `<playlist>.bak` over its playlist.
 
