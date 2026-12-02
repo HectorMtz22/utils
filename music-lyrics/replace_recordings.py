@@ -181,6 +181,8 @@ PROMPT_HELP = {
             "one by one)  [q] stop, decline the rest: ",
     "name": "[y] yes  [n] no  [a] yes to all remaining name matches  [q] stop, decline the rest: ",
     "remove": "[y] yes  [n] no  [a] yes to all remaining folders  [q] stop, decline the rest: ",
+    "isrc+remove": "[y] yes  [n] no  [a] yes to all remaining folders (folders to remove and name "
+                   "matches are still asked)  [q] stop, decline the rest: ",
 }
 
 
@@ -237,7 +239,7 @@ def confirm(plan, ask=input, root=""):
     approved, declined = [], []
     answer, section = "", "isrc"
     for text, matches in _prompts(plan, root):
-        if matches[0].how != section:  # "a" never carries over into the name matches
+        if matches[0].how != section:  # "a" never carries over into the next group
             section = matches[0].how
             answer = "" if answer == "a" else answer
         if answer == "q":
@@ -247,7 +249,8 @@ def confirm(plan, ask=input, root=""):
             print(text)
             answer = ""
             while answer not in ("y", "n", "a", "q"):
-                answer = ask(PROMPT_HELP[section]).strip().lower()
+                help_key = "isrc+remove" if section == "isrc" and plan.remove else section
+                answer = ask(PROMPT_HELP[help_key]).strip().lower()
         (approved if answer in ("y", "a") else declined).extend(matches)
     return approved, declined
 
@@ -277,8 +280,9 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     summary = [f"- {replaced}: {n_replaced}"]
     if plan.all_recordings:
         summary.append(f"- {removed}: {len(approved) - n_replaced}")
+    else:
+        summary.append(f"- Kept, no Tidal copy: {len(plan.no_copy)}")
     summary += [
-        f"- Kept, no Tidal copy: {len(plan.no_copy)}",
         f"- Kept, uncertain: {len(plan.uncertain)}",
         f"- Kept, declined: {len(declined)}",
     ]
@@ -294,7 +298,8 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     if plan.all_recordings:
         lines += _section("Playlists with removed songs", [
             f"- {rel(p)}: {n} line(s)" for p, n in sorted((removed_refs or {}).items())])
-    lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
+    if not plan.all_recordings:  # under --all-recordings these are removed, not kept
+        lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
     lines += _section("Kept — uncertain", [f"- {rel(t.path)}" for t in plan.uncertain])
     lines += _section("Kept — declined", [f"- {rel(m.recording.path)}" for m in declined])
     lines += _section("Kept — could not move", [

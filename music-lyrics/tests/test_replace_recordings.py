@@ -565,3 +565,21 @@ def test_main_default_apply_still_mentions_bak_and_lyrics(tmp_path, capsys):
     assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
     out = capsys.readouterr().out
     assert "✓ Replaced 1" in out and ".bak" in out and "lyrics_on_nas" in out
+
+
+def test_confirm_exact_help_mentions_removals_only_when_there_are_some(tmp_path):
+    prompts = []
+    ask = lambda prompt="": prompts.append(prompt) or "y"
+    removal = rr.Match(_rec(tmp_path / "Rec" / "b.flac"), None, "remove")
+    rr.confirm(rr.Plan(exact=[_match(tmp_path, "Rec", "a.flac")], remove=[removal]), ask=ask)
+    rr.confirm(rr.Plan(exact=[_match(tmp_path, "Rec", "a.flac")]), ask=ask)
+    assert "folders to remove" in prompts[0]
+    assert "folders to remove" not in prompts[2]
+
+
+def test_render_report_all_recordings_hides_kept_no_copy(tmp_path):
+    plan = rr.Plan(all_recordings=True)
+    report = rr.render_report([], [], plan, {}, {}, str(tmp_path), applied=False)
+    assert "no Tidal copy" not in report
+    default = rr.render_report([], [], rr.Plan(), {}, {}, str(tmp_path), applied=False)
+    assert "- Kept, no Tidal copy: 0" in default and "## Kept — no Tidal copy" in default
