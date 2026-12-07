@@ -41,13 +41,29 @@ as it was just before as `<playlist>.bak`, replacing any older one). Legacy
 non-UTF-8 playlists (e.g. cp1252 `.m3u`) are read and written back in their own
 encoding. A report is
 written to `_replaced_recordings/report-YYYY-MM-DD-HHMMSS.md`.
-Ctrl-C while moving stops cleanly: playlists for files already moved are still
-fixed and the report is still written. A song moves with its `.lrc` or not at
-all, and a playlist that can't be updated (or Ctrl-C while updating them) is
+Ctrl-C after the prompts never cuts a step in half: while moving, it stops after
+the current song (which moves with its `.lrc` or not at all); while updating
+playlists, it stops after the current playlist. Either way, playlists for the
+files already moved are fixed and the report is still written, however many
+times you press it (Ctrl-\ quits at once). A playlist that can't be updated is
 listed in the report instead of stopping it.
 
 The `.lrc` moves with its recording, so the Tidal copy may lack lyrics: run
 `uv run python lyrics_on_nas.py` afterwards to fetch them.
+
+**Remove every recording:** add `--all-recordings`. There is no name matching
+and no per-song question. Recordings with an exact ISRC match are replaced as
+above (playlists repointed). Every other recording is moved to
+`_replaced_recordings/` as well, after you confirm each folder. Their playlist
+entries can't be repointed, so they will be broken: the preview and the report
+list them under "Playlists with removed songs". A playlist left with nothing
+but removed recordings is deleted (moved to `_replaced_recordings/` too, along
+with its `.bak` if it has one).
+
+```bash
+uv run python replace_recordings.py --all-recordings            # preview
+uv run python replace_recordings.py --all-recordings --apply    # asks, then replaces and removes
+```
 
 **Undo:** move the files back from `_replaced_recordings/` to the same relative
 path in the library, and copy each `<playlist>.bak` over its playlist.

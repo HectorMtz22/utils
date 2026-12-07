@@ -2,7 +2,9 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from dataclasses import dataclass, field
 
@@ -66,8 +68,8 @@ def scan_library(root):
 @dataclass
 class Match:
     recording: Track
-    tidal: Track
-    how: str  # "isrc" | "name"
+    tidal: Track | None  # None when removing without a Tidal check
+    how: str  # "isrc" | "name" | "remove"
 
 
 @dataclass
@@ -76,6 +78,8 @@ class Plan:
     by_name: list = field(default_factory=list)
     no_copy: list = field(default_factory=list)
     uncertain: list = field(default_factory=list)
+    remove: list = field(default_factory=list)  # --all-recordings: recordings with no ISRC match
+    all_recordings: bool = False
 
 
 def normalize(text):
@@ -91,8 +95,8 @@ def name_key(track):
     return f"{artist}|{title}" if artist and title else ""
 
 
-def build_plan(tracks):
-    plan = Plan(uncertain=[t for t in tracks if t.kind == "uncertain"])
+def build_plan(tracks, all_recordings=False):
+    plan = Plan(uncertain=[t for t in tracks if t.kind == "uncertain"], all_recordings=all_recordings)
     candidates = sorted((t for t in tracks if t.kind == "tidal"), key=lambda t: t.path)
     by_isrc = {}
     by_key = {}
@@ -109,6 +113,8 @@ def build_plan(tracks):
                      if not (isrc and t.isrc and t.isrc.upper() != isrc)]
         if tidal:
             plan.exact.append(Match(rec, tidal, "isrc"))
+        elif all_recordings:  # no name matching: anything without an exact match goes
+            plan.remove.append(Match(rec, None, "remove"))
         elif same_name:
             closest = min(same_name, key=lambda t: abs(t.duration - rec.duration))
             plan.by_name.append(Match(rec, closest, "name"))
@@ -153,6 +159,26 @@ def dead_entries(text, playlist_dir):
     return [e for e in entries if e and not os.path.exists(os.path.join(playlist_dir, e))]
 
 
+def _entries(playlist):
+    return [e for e in (_entry(line) for line in _lines(_read(playlist)[0])) if e]
+
+
+def broken_by_removal(playlists, removed):
+    """({playlist: count} with some entries pointing at removed recordings,
+    {playlist: count} with nothing else). Unreadable playlists are skipped."""
+    gone = {unicodedata.normalize("NFC", p) for p in removed}
+    refs, emptied = {}, {}
+    for p in playlists:
+        try:
+            entries = _entries(p)
+        except OSError:
+            continue
+        count = sum(1 for e in entries if _resolve(e, os.path.dirname(p)) in gone)
+        if count:
+            (emptied if count == len(entries) else refs)[p] = count
+    return refs, emptied
+
+
 def find_playlists(root):
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -166,6 +192,9 @@ PROMPT_HELP = {
     "isrc": "[y] yes  [n] no  [a] yes to all remaining folders (name matches are still asked "
             "one by one)  [q] stop, decline the rest: ",
     "name": "[y] yes  [n] no  [a] yes to all remaining name matches  [q] stop, decline the rest: ",
+    "remove": "[y] yes  [n] no  [a] yes to all remaining folders  [q] stop, decline the rest: ",
+    "isrc+remove": "[y] yes  [n] no  [a] yes to all remaining folders (folders to remove are "
+                   "still asked)  [q] stop, decline the rest: ",
 }
 
 
@@ -173,13 +202,13 @@ def _plural(n, word):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def move_to_trash(path, root):
+def move_to_trash(path, root, with_lrc=True):
     """Move a file (and its sibling .lrc) into root/_replaced_recordings/, keeping its folders."""
     rel = os.path.relpath(path, root)
     dest = os.path.join(root, TRASH_DIR, rel)
     lrc = os.path.splitext(path)[0] + ".lrc"
     lrc_dest = os.path.splitext(dest)[0] + ".lrc"
-    has_lrc = os.path.exists(lrc)
+    has_lrc = with_lrc and os.path.exists(lrc)
     for target in (dest, lrc_dest if has_lrc else None):
         if target and os.path.lexists(target):
             raise FileExistsError(f"already in trash: {os.path.relpath(target, root)}")
@@ -194,6 +223,11 @@ def move_to_trash(path, root):
     return dest
 
 
+def _in_trash(path, root):
+    dest = os.path.join(root, TRASH_DIR, os.path.relpath(path, root))
+    return not os.path.lexists(path) and os.path.lexists(dest)
+
+
 def _mmss(seconds):
     return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
 
@@ -205,11 +239,15 @@ def _rel(path, root):
 def _prompts(plan, root):
     """(text, matches) per question: one per recording folder, one per name match."""
     folders = {}
-    for m in plan.exact:
-        folders.setdefault(os.path.dirname(m.recording.path), []).append(m)
-    for folder, matches in folders.items():
-        lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with an exact Tidal copy:"]
-        lines += [f"  {os.path.basename(m.recording.path)} -> {_rel(m.tidal.path, root)}" for m in matches]
+    for m in plan.exact + plan.remove:
+        folders.setdefault((m.how, os.path.dirname(m.recording.path)), []).append(m)
+    for (how, folder), matches in folders.items():
+        if how == "remove":
+            lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with no exact Tidal match, to remove:"]
+            lines += [f"  {os.path.basename(m.recording.path)}" for m in matches]
+        else:
+            lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with an exact Tidal copy:"]
+            lines += [f"  {os.path.basename(m.recording.path)} -> {_rel(m.tidal.path, root)}" for m in matches]
         yield "\n".join(lines), matches
     for m in plan.by_name:
         rec, tidal = m.recording, m.tidal
@@ -222,7 +260,7 @@ def confirm(plan, ask=input, root=""):
     approved, declined = [], []
     answer, section = "", "isrc"
     for text, matches in _prompts(plan, root):
-        if matches[0].how != section:  # "a" never carries over into the name matches
+        if matches[0].how != section:  # "a" never carries over into the next group
             section = matches[0].how
             answer = "" if answer == "a" else answer
         if answer == "q":
@@ -232,7 +270,8 @@ def confirm(plan, ask=input, root=""):
             print(text)
             answer = ""
             while answer not in ("y", "n", "a", "q"):
-                answer = ask(PROMPT_HELP[section]).strip().lower()
+                help_key = "isrc+remove" if section == "isrc" and plan.remove else section
+                answer = ask(PROMPT_HELP[help_key]).strip().lower()
         (approved if answer in ("y", "a") else declined).extend(matches)
     return approved, declined
 
@@ -248,7 +287,7 @@ def _section(title, lines):
 
 
 def render_report(approved, declined, plan, playlist_changes, dead, root, applied, failed=(),
-                  not_reached=(), playlist_errors=()):
+                  not_reached=(), playlist_errors=(), removed_refs=None, deleted_playlists=()):
     rel = lambda p: _rel(p, root)
     by_folder = {}
     for m in approved:
@@ -257,22 +296,36 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
         f"- {rel(folder)}: {'partially' if _audio_left(folder, gone) else 'fully'} erased"
         for folder, gone in sorted(by_folder.items())
     ]
-    summary = [
-        f"- {'Replaced' if applied else 'Would replace'}: {len(approved)}",
-        f"- Kept, no Tidal copy: {len(plan.no_copy)}",
+    replaced, removed = ("Replaced", "Removed") if applied else ("Would replace", "Would remove")
+    n_replaced = sum(1 for m in approved if m.tidal)
+    summary = [f"- {replaced}: {n_replaced}"]
+    if plan.all_recordings:
+        summary.append(f"- {removed}: {len(approved) - n_replaced}")
+    else:
+        summary.append(f"- Kept, no Tidal copy: {len(plan.no_copy)}")
+    summary += [
         f"- Kept, uncertain: {len(plan.uncertain)}",
         f"- Kept, declined: {len(declined)}",
         f"- Kept, not reached (stopped): {len(not_reached)}",
     ]
-    lines = [f"# Replace recordings report - {datetime.now():%Y-%m-%d %H:%M}", ""]
+    title = "Replace and remove recordings" if plan.all_recordings else "Replace recordings"
+    lines = [f"# {title} report - {datetime.now():%Y-%m-%d %H:%M}", ""]
     lines += _section("Summary", summary)
     lines += _section("Erased songs", [
-        f"- {rel(m.recording.path)} -> {rel(m.tidal.path)} ({m.how})" for m in approved])
+        f"- {rel(m.recording.path)} -> {rel(m.tidal.path)} ({m.how})" if m.tidal
+        else f"- {rel(m.recording.path)} (removed, no exact Tidal match)" for m in approved])
     lines += _section("Albums affected", albums)
     lines += _section("Playlists updated", [
         f"- {rel(p)}: {n} line(s)" for p, n in sorted(playlist_changes.items())])
     lines += _section("Playlists not updated", [f"- {rel(p)}: {error}" for p, error in playlist_errors])
-    lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
+    if plan.all_recordings:
+        lines += _section("Playlists with removed songs", [
+            f"- {rel(p)}: {n} line(s)" for p, n in sorted((removed_refs or {}).items())])
+        deleted_title = "Playlists deleted" if applied else "Playlists to delete"
+        lines += _section(f"{deleted_title} (only removed songs)", [
+            f"- {rel(p)}" for p in sorted(deleted_playlists)])
+    if not plan.all_recordings:  # under --all-recordings these are removed, not kept
+        lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
     lines += _section("Kept — uncertain", [f"- {rel(t.path)}" for t in plan.uncertain])
     lines += _section("Kept — declined", [f"- {rel(m.recording.path)}" for m in declined])
     lines += _section("Kept — not reached (stopped)", [f"- {rel(m.recording.path)}" for m in not_reached])
@@ -308,8 +361,11 @@ def _print_header(root, plan, n_recordings):
     print(f"Library: {root}")
     print(f"  {_plural(n_recordings, 'recording')} found")
     print(f"  {len(plan.exact)} exact matches (same ISRC)")
-    print(f"  {len(plan.by_name)} name matches (same artist + title, you confirm each)")
-    print(f"  {len(plan.no_copy)} with no Tidal copy (kept)")
+    if plan.all_recordings:
+        print(f"  {len(plan.remove)} with no exact Tidal match (removed)")
+    else:
+        print(f"  {len(plan.by_name)} name matches (same artist + title, you confirm each)")
+        print(f"  {len(plan.no_copy)} with no Tidal copy (kept)")
     print(f"  {len(plan.uncertain)} uncertain (kept)")
 
 
@@ -322,10 +378,14 @@ def _dead_by_playlist(playlists, root):
     return dead
 
 
-def _fix_playlists(playlists, moved, root):
+def _fix_playlists(playlists, moved, root, stop=lambda: False):
     """Returns (changes, errors); a bad playlist or Ctrl-C never stops the report being written."""
     changes, errors = {}, []
     for i, p in enumerate(playlists):
+        if stop():
+            print("\n⚠ Stopped by user — leaving the remaining playlists unchanged")
+            errors += [(q, "stopped by user") for q in playlists[i:]]
+            break
         try:
             text, encoding = _read(p)
             new, count = rewrite_playlist(text, os.path.dirname(p), moved)
@@ -343,34 +403,95 @@ def _fix_playlists(playlists, moved, root):
     return changes, errors
 
 
-def _move_all(approved, root):
-    """Move approved recordings. Returns (done, failed, not_reached); Ctrl-C stops the loop."""
+def _move_all(approved, root, stop=lambda: False):
+    """Move approved recordings. Returns (done, failed, not_reached); stop() is checked
+    between files, and a raw Ctrl-C (no handler installed) also stops the loop."""
     done, failed = [], []
     print(f"\nReplacing {_plural(len(approved), 'recording')}...")
-    for i, m in enumerate(approved):
-        rel = os.path.relpath(m.recording.path, root)
-        try:
-            move_to_trash(m.recording.path, root)
-        except KeyboardInterrupt:
-            print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
-            return done, failed, approved[i:]
-        except OSError as e:
-            print(f"  ✗ Could not move {rel}: {e}")
-            failed.append((m, str(e)))
-        else:
-            print(f"  ✓ {rel}")
-            done.append(m)
+    try:
+        for i, m in enumerate(approved):
+            if stop():
+                print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
+                return done, failed, approved[i:]
+            rel = os.path.relpath(m.recording.path, root)
+            try:
+                move_to_trash(m.recording.path, root)
+            except OSError as e:
+                failed.append((m, str(e)))
+                print(f"  ✗ Could not move {rel}: {e}")
+            else:
+                done.append(m)
+                print(f"  ✓ {rel}")
+    except KeyboardInterrupt:
+        # Ctrl-C can land anywhere in the loop: trust the disk, not the lists, for what moved
+        reached = {id(m) for m in done} | {id(m) for m, _ in failed}
+        rest = [m for m in approved if id(m) not in reached]
+        done += [m for m in rest if _in_trash(m.recording.path, root)]
+        not_reached = [m for m in rest if not _in_trash(m.recording.path, root)]
+        print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
+        return done, failed, not_reached
     return done, failed, []
 
 
+class _CtrlC:
+    """SIGINT handler for --apply after the prompts: Ctrl-C never cuts a step in half (a song
+    and its .lrc, a playlist write, the report). It is noted, and the loop stops before its
+    next step. Ctrl-\\ still quits at once."""
+
+    def __init__(self):
+        self.requested, self.message = False, ""
+
+    def phase(self, message):
+        self.requested, self.message = False, message
+
+    def __call__(self, signum, frame):
+        if not self.requested:
+            print(f"\n⚠ Ctrl-C: {self.message}")
+        self.requested = True
+
+
+@contextmanager
+def _handle_ctrl_c():
+    handler = _CtrlC()
+    try:
+        old = signal.signal(signal.SIGINT, handler)
+    except ValueError:  # not the main thread: Ctrl-C isn't delivered here anyway
+        old = None
+    try:
+        yield handler
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGINT, old)
+
+
 def _preview_changes(playlists, matches):
-    moved = {m.recording.path: m.tidal.path for m in matches}
+    moved = {m.recording.path: m.tidal.path for m in matches if m.tidal}
     changes = {}
     for p in playlists:
         count = rewrite_playlist(_read(p)[0], os.path.dirname(p), moved)[1]
         if count:
             changes[p] = count
     return changes
+
+
+def _delete_playlists(emptied, root, removed_refs):
+    """Move playlists that only held removed songs (and their .bak) to the trash;
+    one that can't be moved is listed as broken instead."""
+    deleted = []
+    for p, count in emptied.items():
+        try:
+            move_to_trash(p, root, with_lrc=False)
+        except OSError as e:
+            print(f"  ✗ Could not delete playlist {os.path.relpath(p, root)}: {e}")
+            removed_refs[p] = count
+            continue
+        deleted.append(p)
+        if os.path.exists(p + ".bak"):
+            try:
+                move_to_trash(p + ".bak", root, with_lrc=False)
+            except OSError as e:
+                print(f"  ✗ Could not move {os.path.relpath(p, root)}.bak: {e}")
+    return deleted
 
 
 def _apply(root, plan, playlists, ask):
@@ -380,31 +501,52 @@ def _apply(root, plan, playlists, ask):
         print("\nCancelled — nothing changed.")
         return 1
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
-    done, failed, not_reached = _move_all(approved, root)
-    moved = {m.recording.path: m.tidal.path for m in done}
-    changes, playlist_errors = _fix_playlists(playlists, moved, root)
-    report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed,
-                           not_reached=not_reached, playlist_errors=playlist_errors)
-    name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
-    path = os.path.join(root, TRASH_DIR, name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    _write(path, report)
+    with _handle_ctrl_c() as ctrl_c:
+        ctrl_c.phase("stopping after the current file, then fixing playlists and writing the report")
+        done, failed, not_reached = _move_all(approved, root, stop=lambda: ctrl_c.requested)
+        moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
+        ctrl_c.phase("stopping after the current playlist, then writing the report")
+        changes, playlist_errors = _fix_playlists(playlists, moved, root,
+                                                  stop=lambda: ctrl_c.requested)
+        ctrl_c.phase("writing the report first, one moment")
+        removed_refs, emptied = broken_by_removal(
+            playlists, [m.recording.path for m in done if not m.tidal])
+        deleted = _delete_playlists(emptied, root, removed_refs)
+        report = render_report(done, declined, plan, changes, dead, root, applied=True,
+                               failed=failed, not_reached=not_reached,
+                               playlist_errors=playlist_errors, removed_refs=removed_refs,
+                               deleted_playlists=deleted)
+        name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
+        path = os.path.join(root, TRASH_DIR, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _write(path, report)
     skipped = f", {len(failed)} could not be moved" if failed else ""
     skipped += f", {len(not_reached)} not reached" if not_reached else ""
+    n_replaced = len(moved)
+    counts = f"Replaced {n_replaced}"
+    if plan.all_recordings:
+        counts += f", removed {len(done) - n_replaced}"
     unfixed = f", {len(playlist_errors)} not updated" if playlist_errors else ""
-    print(f"\n✓ Replaced {len(done)}, kept {len(declined)} you declined{skipped}, "
-          f"updated {len(changes)} playlist(s){unfixed}.")
+    playlists_done = f"updated {len(changes)} playlist(s){unfixed}"
+    if plan.all_recordings:
+        playlists_done += f", deleted {len(deleted)} playlist(s)"
+    print(f"\n✓ {counts}, kept {len(declined)} you declined{skipped}, {playlists_done}.")
+    if removed_refs:
+        print(f"⚠ {len(removed_refs)} playlist(s) now point at removed songs (listed in the report).")
     print(f"→ Report: {path}")
-    print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)} "
-          f"and restore the playlists from their .bak files.")
-    print("→ Moved recordings took their .lrc with them: run "
-          "`uv run python lyrics_on_nas.py` to fetch lyrics for the Tidal copies.")
+    bak = " and restore the playlists from their .bak files" if changes else ""
+    print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)}{bak}.")
+    if n_replaced:
+        print("→ Moved recordings took their .lrc with them: run "
+              "`uv run python lyrics_on_nas.py` to fetch lyrics for the Tidal copies.")
     return 0
 
 
 def main(argv=None, ask=input):
     parser = argparse.ArgumentParser(description="Replace Audacity recordings with Tidal copies.")
     parser.add_argument("--apply", action="store_true", help="really move files and fix playlists")
+    parser.add_argument("--all-recordings", action="store_true",
+                        help="remove every recording; only exact ISRC matches are replaced (no name matching)")
     parser.add_argument("--music-dir", default=MUSIC_DIR)
     args = parser.parse_args(argv)
     root = os.path.abspath(args.music_dir)
@@ -412,15 +554,22 @@ def main(argv=None, ask=input):
         print(f"✗ Music folder not found: {root}")
         return 1
     tracks = scan_library(root)
-    plan = build_plan(tracks)
+    plan = build_plan(tracks, all_recordings=args.all_recordings)
     _print_header(root, plan, sum(t.kind == "recording" for t in tracks))
     playlists = find_playlists(root)
     if args.apply:
         return _apply(root, plan, playlists, ask)
-    matches = plan.exact + plan.by_name
+    matches = plan.exact + plan.by_name + plan.remove
     print()
-    print(render_report(matches, [], plan, _preview_changes(playlists, matches), _dead_by_playlist(playlists, root), root, applied=False))
-    print(f"Nothing changed. Run again with --apply to replace {_plural(len(matches), 'recording')}.")
+    removed_refs, emptied = broken_by_removal(playlists, [m.recording.path for m in plan.remove])
+    print(render_report(matches, [], plan, _preview_changes(playlists, matches),
+                        _dead_by_playlist(playlists, root), root, applied=False,
+                        removed_refs=removed_refs, deleted_playlists=emptied))
+    if plan.all_recordings:
+        todo = f"replace {len(matches) - len(plan.remove)} and remove {len(plan.remove)} recording(s)"
+    else:
+        todo = f"replace {_plural(len(matches), 'recording')}"
+    print(f"Nothing changed. Run again with --apply to {todo}.")
     return 0
 
 
