@@ -906,3 +906,36 @@ def test_main_apply_keeps_an_existing_ndignore(tmp_path):
     (root / rr.TRASH_DIR / ".ndignore").write_text("*.flac\n")
     assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
     assert (root / rr.TRASH_DIR / ".ndignore").read_text() == "*.flac\n"
+
+
+def test_main_apply_undo_hint_says_to_leave_ndignore(tmp_path, capsys):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    undo = next(l for l in capsys.readouterr().out.splitlines() if "To undo" in l)
+    assert "leave .ndignore and the report" in undo
+
+
+def test_main_apply_carries_on_if_ndignore_cannot_be_created(tmp_path, capsys, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    real_open = open
+
+    def no_dotfiles(path, *args, **kw):
+        if str(path).endswith(".ndignore"):
+            raise PermissionError("dotfiles vetoed")
+        return real_open(path, *args, **kw)
+
+    monkeypatch.setattr(rr, "open", no_dotfiles, raising=False)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert not os.path.exists(rec) and playlist.read_text() == "Tidal/a.flac\n"
+    assert list((root / rr.TRASH_DIR).glob("report-*.md"))
+    out = capsys.readouterr().out
+    assert "Could not create" in out and "Navidrome may index" in out
+
+
+@pytest.mark.parametrize("content, warned", [("*.md\n", True), ("", False)])
+def test_main_apply_notes_a_kept_non_blank_ndignore(tmp_path, capsys, content, warned):
+    root, rec, playlist = _library(tmp_path)
+    (root / rr.TRASH_DIR).mkdir()
+    (root / rr.TRASH_DIR / ".ndignore").write_text(content)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert ("isn't blank" in capsys.readouterr().out) is warned

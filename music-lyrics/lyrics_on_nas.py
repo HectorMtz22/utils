@@ -106,6 +106,7 @@ def resolve_synced(artist, title):
 
 def main():
     for root, dirs, files in os.walk(MUSIC_DIR):
+        dirs[:] = [d for d in dirs if d != "_replaced_recordings"]  # replace_recordings.py's trash
         for file in files:
             if not file.endswith((".flac", ".mp3")):
                 continue
