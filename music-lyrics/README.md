@@ -68,6 +68,12 @@ uv run python replace_recordings.py --all-recordings --apply    # asks, then rep
 **Undo:** move the files back from `_replaced_recordings/` to the same relative
 path in the library, and copy each `<playlist>.bak` over its playlist.
 
+**Navidrome:** `--apply` puts a blank `.ndignore` in `_replaced_recordings/`
+(before moving anything), so Navidrome doesn't index the moved recordings as
+duplicates. An existing `.ndignore` there is left as it is. When undoing, don't
+move the `.ndignore` back into the library. Navidrome's docs don't say whether
+`.ndignore` also stops playlist auto-import from that folder.
+
 ## Develop
 
 ```bash

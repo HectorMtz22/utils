@@ -882,3 +882,27 @@ def test_main_all_recordings_deleted_playlist_takes_its_bak(tmp_path):
     assert rr.main(args, ask=lambda p="": "y") == 0
     assert not (root / "solo.m3u.bak").exists()
     assert (root / rr.TRASH_DIR / "solo.m3u.bak").read_text() == "older\n"
+
+
+# ---------------------------------------------------------------------------
+# Navidrome: the trash folder carries a blank .ndignore
+# ---------------------------------------------------------------------------
+
+def test_main_apply_creates_blank_ndignore_in_trash(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert (root / rr.TRASH_DIR / ".ndignore").read_bytes() == b""  # blank = skip whole folder
+
+
+def test_main_apply_creates_ndignore_even_when_everything_is_declined(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "n") == 0
+    assert (root / rr.TRASH_DIR / ".ndignore").exists()
+
+
+def test_main_apply_keeps_an_existing_ndignore(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    (root / rr.TRASH_DIR).mkdir()
+    (root / rr.TRASH_DIR / ".ndignore").write_text("*.flac\n")
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert (root / rr.TRASH_DIR / ".ndignore").read_text() == "*.flac\n"

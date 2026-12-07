@@ -223,6 +223,17 @@ def move_to_trash(path, root, with_lrc=True):
     return dest
 
 
+def prepare_trash(root):
+    """Create the trash folder with a blank .ndignore, so Navidrome skips it and everything
+    under it (a blank file means "ignore this folder"; a pattern file is left as it is)."""
+    trash = os.path.join(root, TRASH_DIR)
+    os.makedirs(trash, exist_ok=True)
+    ndignore = os.path.join(trash, ".ndignore")
+    if not os.path.lexists(ndignore):
+        open(ndignore, "wb").close()
+    return trash
+
+
 def _in_trash(path, root):
     dest = os.path.join(root, TRASH_DIR, os.path.relpath(path, root))
     return not os.path.lexists(path) and os.path.lexists(dest)
@@ -501,6 +512,7 @@ def _apply(root, plan, playlists, ask):
         print("\nCancelled — nothing changed.")
         return 1
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
+    prepare_trash(root)  # before the first move, so Navidrome never indexes the trash
     with _handle_ctrl_c() as ctrl_c:
         ctrl_c.phase("stopping after the current file, then fixing playlists and writing the report")
         done, failed, not_reached = _move_all(approved, root, stop=lambda: ctrl_c.requested)
