@@ -78,6 +78,38 @@ refuses dotfiles, you get a warning and the run carries on. Never move the
 from Navidrome. `lyrics_on_nas.py` skips `_replaced_recordings/` too. Navidrome's
 docs don't say whether `.ndignore` also stops playlist auto-import from that folder.
 
+### Speed on a NAS (SMB)
+
+Over SMB most of the time goes to waiting on network round trips, not to
+transferring data. Measured on a 2,807-FLAC library (1,731 folders, 39
+playlists) mounted from a TrueNAS share in Finder, a dry run took **377 s**
+before and **18 s** now (11 s on a second run, while macOS still caches the
+listing). The script:
+
+- lists the library **once**, 16 folders at a time (it used to walk it twice,
+  one folder at a time: ~64 s → ~3 s);
+- reads only each FLAC's tag and length blocks and **skips embedded cover art**,
+  16 files at a time. mutagen read ~1.5 MB per file, mostly pictures; now it's
+  ~2 KB (~6 min → ~12 s). FLACs with an ID3 header still go through mutagen;
+- checks playlist entries against that listing and only asks the NAS about
+  entries it doesn't find (1,789 checks, ~8 s → ~1 s). This also stops
+  accented names being reported as broken when the playlist and the share
+  encode the accents differently.
+
+If it is still slow for you:
+
+- **Use a wired connection.** Wi-Fi adds latency to every round trip.
+- **Run it on the NAS itself**, over SSH, with `MUSIC_DIR` set to the
+  dataset's local path (e.g. `/mnt/<pool>/music-library`). There is no network
+  in the way at all. On TrueNAS this needs Python and `uv` in a shell where you
+  are allowed to install them, for example a container.
+- **Turn off SMB packet signing** on your Mac, if your home network is trusted:
+  add `[default]` and `signing_required=no` to `/etc/nsmb.conf`, then unmount and
+  reconnect the share. Signing every packet costs throughput; it protects
+  against tampering on untrusted networks. (Not measured here.)
+- **Leave the share alone while it runs.** Finder previews, Spotlight or
+  Navidrome scanning the same share compete for the same connection.
+
 ## Develop
 
 ```bash

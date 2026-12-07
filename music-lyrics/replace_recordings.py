@@ -4,6 +4,7 @@ import re
 import shutil
 import signal
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from mutagen.flac import FLAC
 
 MUSIC_DIR = os.environ.get("MUSIC_DIR", "/Volumes/music-library")
 TRASH_DIR = "_replaced_recordings"
+WORKERS = 16  # over SMB most time is waiting on round trips, so overlap them
 
 
 @dataclass
@@ -39,30 +41,114 @@ def classify(vendor, keys):
     return "other"
 
 
+def _vorbis_comments(data):
+    """(vendor, {lowercase key: [values]}) from a VORBIS_COMMENT block."""
+    take = lambda pos: int.from_bytes(data[pos:pos + 4], "little")
+    size = take(0)
+    vendor, pos = data[4:4 + size].decode("utf-8", "replace"), 4 + size
+    count, pos, tags = take(pos), pos + 4, {}
+    for _ in range(count):
+        size = take(pos)
+        key, _, value = data[pos + 4:pos + 4 + size].decode("utf-8", "replace").partition("=")
+        tags.setdefault(key.lower(), []).append(value)
+        pos += 4 + size
+    return vendor, tags
+
+
+def read_flac_tags(path):
+    """(vendor, tags, seconds) from the STREAMINFO and VORBIS_COMMENT blocks only, seeking
+    past the rest: embedded cover art is often over 1 MB, and over SMB reading it was most of
+    the scan. None if the file doesn't start with "fLaC" (e.g. an ID3 header first)."""
+    vendor, tags, seconds = "", {}, 0.0
+    with open(path, "rb") as f:
+        if f.read(4) != b"fLaC":
+            return None
+        while True:
+            header = f.read(4)
+            if len(header) < 4:
+                raise ValueError("truncated FLAC metadata")
+            last, kind, size = header[0] & 0x80, header[0] & 0x7F, int.from_bytes(header[1:], "big")
+            if kind == 0:  # STREAMINFO: 20-bit sample rate and 36-bit sample count at byte 10
+                packed = int.from_bytes(f.read(size)[10:18], "big")
+                rate, samples = packed >> 44, packed & ((1 << 36) - 1)
+                seconds = samples / rate if rate else 0.0
+            elif kind == 4:
+                block = f.read(size)
+                if len(block) < size:
+                    raise ValueError("truncated FLAC metadata")
+                vendor, tags = _vorbis_comments(block)
+            else:
+                f.seek(size, 1)
+            if last:
+                return vendor, tags, seconds
+
+
+def _mutagen_tags(path):
+    """Slow path (reads every metadata block) for FLACs read_flac_tags can't handle."""
+    audio = FLAC(path)
+    vendor = audio.tags.vendor  # no tags at all: AttributeError, so the track is "other"
+    return vendor, {k.lower(): audio[k] for k in audio.keys()}, audio.info.length
+
+
 def read_track(path):
     try:
-        audio = FLAC(path)
-        keys = {k.lower() for k in audio.keys()}
-        first = lambda key: audio.get(key, [""])[0]
+        vendor, tags, seconds = read_flac_tags(path) or _mutagen_tags(path)
+        first = lambda key: tags.get(key, [""])[0]
         return Track(
             path=path,
-            kind=classify(audio.tags.vendor, keys),
+            kind=classify(vendor, set(tags)),
             isrc=first("isrc"),
             artist=first("artist"),
             title=first("title"),
             album=first("album"),
-            duration=audio.info.length,
+            duration=seconds,
         )
     except Exception:
         return Track(path=path, kind="other")
 
 
+@dataclass
+class Library:
+    flacs: list
+    playlists: list
+    files: set  # every file path seen (NFC), so existence checks need no network call
+
+
+def _scandir(path):
+    try:
+        with os.scandir(path) as it:
+            return list(it)
+    except OSError:
+        return []
+
+
+def walk_library(root):
+    """One walk of the library, skipping the trash; folders are listed WORKERS at a time."""
+    flacs, playlists, files, pending = [], [], set(), [root]
+    with ThreadPoolExecutor(WORKERS) as pool:
+        while pending:
+            listings, pending = list(pool.map(_scandir, pending)), []
+            for entry in (e for listing in listings for e in listing):
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name != TRASH_DIR:
+                        pending.append(entry.path)
+                    continue
+                files.add(unicodedata.normalize("NFC", entry.path))
+                name = entry.name.lower()
+                if name.endswith(".flac"):
+                    flacs.append(entry.path)
+                elif name.endswith((".m3u", ".m3u8")):
+                    playlists.append(entry.path)
+    return Library(sorted(flacs), sorted(playlists), files)
+
+
+def read_tracks(paths):
+    with ThreadPoolExecutor(WORKERS) as pool:
+        return list(pool.map(read_track, paths))
+
+
 def scan_library(root):
-    paths = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != TRASH_DIR]
-        paths += [os.path.join(dirpath, f) for f in filenames if f.lower().endswith(".flac")]
-    return [read_track(p) for p in sorted(paths)]
+    return read_tracks(walk_library(root).flacs)
 
 
 @dataclass
@@ -154,9 +240,11 @@ def rewrite_playlist(text, playlist_dir, moved):
     return "".join(out), count
 
 
-def dead_entries(text, playlist_dir):
+def dead_entries(text, playlist_dir, known=frozenset()):
+    """Entries whose file is missing. Paths in `known` (from the walk) need no disk check."""
     entries = (_entry(line) for line in _lines(text))
-    return [e for e in entries if e and not os.path.exists(os.path.join(playlist_dir, e))]
+    return [e for e in entries if e and _resolve(e, playlist_dir) not in known
+            and not os.path.exists(os.path.join(playlist_dir, e))]
 
 
 def _entries(playlist):
@@ -180,11 +268,7 @@ def broken_by_removal(playlists, removed):
 
 
 def find_playlists(root):
-    found = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != TRASH_DIR]
-        found += [os.path.join(dirpath, f) for f in filenames if f.lower().endswith((".m3u", ".m3u8"))]
-    return sorted(found)
+    return walk_library(root).playlists
 
 
 AUDIO_EXTS = (".flac", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".aac")
@@ -387,10 +471,10 @@ def _print_header(root, plan, n_recordings):
     print(f"  {len(plan.uncertain)} uncertain (kept)")
 
 
-def _dead_by_playlist(playlists, root):
+def _dead_by_playlist(playlists, root, known=frozenset()):
     dead = {}
     for p in playlists:
-        found = dead_entries(_read(p)[0], os.path.dirname(p))
+        found = dead_entries(_read(p)[0], os.path.dirname(p), known)
         if found:
             dead[os.path.relpath(p, root)] = found
     return dead
@@ -512,13 +596,13 @@ def _delete_playlists(emptied, root, removed_refs):
     return deleted
 
 
-def _apply(root, plan, playlists, ask):
+def _apply(root, plan, playlists, ask, known=frozenset()):
     try:
         approved, declined = confirm(plan, ask=ask, root=root)
     except (KeyboardInterrupt, EOFError):
         print("\nCancelled — nothing changed.")
         return 1
-    dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
+    dead = _dead_by_playlist(playlists, root, known)  # before moving, so our moves don't count
     with _handle_ctrl_c() as ctrl_c:
         ctrl_c.phase("stopping after the current file, then fixing playlists and writing the report")
         prepare_trash(root)  # before the first move, so Navidrome never indexes the trash
@@ -573,17 +657,18 @@ def main(argv=None, ask=input):
     if not os.path.isdir(root):
         print(f"✗ Music folder not found: {root}")
         return 1
-    tracks = scan_library(root)
+    library = walk_library(root)
+    tracks = read_tracks(library.flacs)
     plan = build_plan(tracks, all_recordings=args.all_recordings)
     _print_header(root, plan, sum(t.kind == "recording" for t in tracks))
-    playlists = find_playlists(root)
+    playlists = library.playlists
     if args.apply:
-        return _apply(root, plan, playlists, ask)
+        return _apply(root, plan, playlists, ask, library.files)
     matches = plan.exact + plan.by_name + plan.remove
     print()
     removed_refs, emptied = broken_by_removal(playlists, [m.recording.path for m in plan.remove])
     print(render_report(matches, [], plan, _preview_changes(playlists, matches),
-                        _dead_by_playlist(playlists, root), root, applied=False,
+                        _dead_by_playlist(playlists, root, library.files), root, applied=False,
                         removed_refs=removed_refs, deleted_playlists=emptied))
     if plan.all_recordings:
         todo = f"replace {len(matches) - len(plan.remove)} and remove {len(plan.remove)} recording(s)"
