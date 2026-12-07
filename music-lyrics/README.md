@@ -32,8 +32,9 @@ MUSIC_DIR=/path/to/music uv run python replace_recordings.py   # or --music-dir 
 
 The preview prints counts and a full report. With `--apply` you are asked per
 album folder (exact matches) or per song (name matches): `y` yes, `n` no,
-`a` yes to all remaining (folders only; name matches are always asked one by
-one), `q` stop and decline the rest. Approved recordings
+`a` yes to all remaining of that kind (at a folder prompt it covers the
+remaining folders, but name matches are still asked; at a name-match prompt it
+covers the remaining name matches), `q` stop and decline the rest. Approved recordings
 (and their `.lrc`) are moved to `<library>/_replaced_recordings/`, and `.m3u` /
 `.m3u8` playlists are repointed to the Tidal files (each run saves the playlist
 as it was just before as `<playlist>.bak`, replacing any older one). Legacy
