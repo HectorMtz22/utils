@@ -223,6 +223,24 @@ def move_to_trash(path, root, with_lrc=True):
     return dest
 
 
+def prepare_trash(root):
+    """Create the trash folder with a blank .ndignore, so Navidrome skips it and everything
+    under it (a blank file means "ignore this folder"; a pattern file is left as it is)."""
+    trash = os.path.join(root, TRASH_DIR)
+    ndignore = os.path.join(trash, ".ndignore")
+    rel = os.path.relpath(ndignore, root)
+    try:
+        os.makedirs(trash, exist_ok=True)
+        if not os.path.lexists(ndignore):
+            open(ndignore, "wb").close()
+        elif os.path.getsize(ndignore):
+            print(f"⚠ Kept your {rel}: it isn't blank, so unless its patterns cover them, "
+                  f"Navidrome may index the moved recordings.")
+    except OSError as e:  # e.g. a NAS share that refuses dotfiles: not worth stopping for
+        print(f"⚠ Could not create {rel} ({e}): Navidrome may index the moved recordings.")
+    return trash
+
+
 def _in_trash(path, root):
     dest = os.path.join(root, TRASH_DIR, os.path.relpath(path, root))
     return not os.path.lexists(path) and os.path.lexists(dest)
@@ -503,6 +521,7 @@ def _apply(root, plan, playlists, ask):
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
     with _handle_ctrl_c() as ctrl_c:
         ctrl_c.phase("stopping after the current file, then fixing playlists and writing the report")
+        prepare_trash(root)  # before the first move, so Navidrome never indexes the trash
         done, failed, not_reached = _move_all(approved, root, stop=lambda: ctrl_c.requested)
         moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
         ctrl_c.phase("stopping after the current playlist, then writing the report")
@@ -535,7 +554,8 @@ def _apply(root, plan, playlists, ask):
         print(f"⚠ {len(removed_refs)} playlist(s) now point at removed songs (listed in the report).")
     print(f"→ Report: {path}")
     bak = " and restore the playlists from their .bak files" if changes else ""
-    print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)}{bak}.")
+    print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)} (leave .ndignore "
+          f"and the report there: a blank .ndignore in the library hides it all from Navidrome){bak}.")
     if n_replaced:
         print("→ Moved recordings took their .lrc with them: run "
               "`uv run python lyrics_on_nas.py` to fetch lyrics for the Tidal copies.")

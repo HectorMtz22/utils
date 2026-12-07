@@ -211,3 +211,14 @@ def test_fetch_netease_skips_instrumental(monkeypatch):
     monkeypatch.setattr(lyrics_on_nas.requests, "get",
                         _make_netease_get(search, lyric))
     assert lyrics_on_nas.fetch_netease("A", "T") == (None, None)
+
+
+def test_main_skips_replace_recordings_trash(tmp_path, monkeypatch):
+    (tmp_path / "a.flac").write_bytes(b"")
+    (tmp_path / "_replaced_recordings").mkdir()
+    (tmp_path / "_replaced_recordings" / "b.flac").write_bytes(b"")
+    seen = []
+    monkeypatch.setattr(lyrics_on_nas, "MUSIC_DIR", str(tmp_path))
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: seen.append(p) or (None, None))
+    lyrics_on_nas.main()
+    assert seen == [str(tmp_path / "a.flac")]

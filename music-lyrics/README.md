@@ -66,7 +66,17 @@ uv run python replace_recordings.py --all-recordings --apply    # asks, then rep
 ```
 
 **Undo:** move the files back from `_replaced_recordings/` to the same relative
-path in the library, and copy each `<playlist>.bak` over its playlist.
+path in the library (but leave `.ndignore` and the reports there), and copy each
+`<playlist>.bak` over its playlist.
+
+**Navidrome:** `--apply` puts a blank `.ndignore` in `_replaced_recordings/`
+(before moving anything), so Navidrome doesn't index the moved recordings as
+duplicates. An existing `.ndignore` there is left as it is (with a warning if
+it isn't blank). If the file can't be created, for example on a share that
+refuses dotfiles, you get a warning and the run carries on. Never move the
+`.ndignore` back into the library: a blank one there hides the whole library
+from Navidrome. `lyrics_on_nas.py` skips `_replaced_recordings/` too. Navidrome's
+docs don't say whether `.ndignore` also stops playlist auto-import from that folder.
 
 ## Develop
 
