@@ -939,3 +939,20 @@ def test_main_apply_notes_a_kept_non_blank_ndignore(tmp_path, capsys, content, w
     (root / rr.TRASH_DIR / ".ndignore").write_text(content)
     assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
     assert ("isn't blank" in capsys.readouterr().out) is warned
+
+
+def test_ctrl_c_while_preparing_trash_stops_before_any_move(tmp_path, capsys, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    real_open = open
+
+    def ctrl_c_on_ndignore(path, *args, **kw):
+        if str(path).endswith(".ndignore"):
+            _ctrl_c()
+        return real_open(path, *args, **kw)
+
+    monkeypatch.setattr(rr, "open", ctrl_c_on_ndignore, raising=False)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert os.path.exists(rec) and playlist.read_text() == "Rec/a.flac\n"
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "## Kept — not reached (stopped)\n- Rec/a.flac" in report
+    assert "⚠ Ctrl-C: stopping after the current file" in capsys.readouterr().out

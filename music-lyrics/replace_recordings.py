@@ -520,8 +520,8 @@ def _apply(root, plan, playlists, ask):
         return 1
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
     with _handle_ctrl_c() as ctrl_c:
-        prepare_trash(root)  # before the first move, so Navidrome never indexes the trash
         ctrl_c.phase("stopping after the current file, then fixing playlists and writing the report")
+        prepare_trash(root)  # before the first move, so Navidrome never indexes the trash
         done, failed, not_reached = _move_all(approved, root, stop=lambda: ctrl_c.requested)
         moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
         ctrl_c.phase("stopping after the current playlist, then writing the report")
