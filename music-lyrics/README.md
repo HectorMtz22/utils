@@ -20,7 +20,8 @@ uv run python lyrics_on_nas.py
 by libFLAC that carry a MusicBrainz track id) and swaps them for the Tidal
 download of the same song (FLACs from Lavf with a `upc` tag). Anything else is
 never touched. Songs are matched by ISRC; if there is none, by artist + title,
-and you confirm each of those yourself.
+and you confirm each of those yourself. Two songs tagged with different ISRCs
+are never name-matched (a live or remixed version keeps its own ISRC).
 
 ```bash
 cd music-lyrics
@@ -35,7 +36,9 @@ album folder (exact matches) or per song (name matches): `y` yes, `n` no,
 one), `q` stop and decline the rest. Approved recordings
 (and their `.lrc`) are moved to `<library>/_replaced_recordings/`, and `.m3u` /
 `.m3u8` playlists are repointed to the Tidal files (each run saves the playlist
-as it was just before as `<playlist>.bak`, replacing any older one). A report is
+as it was just before as `<playlist>.bak`, replacing any older one). Legacy
+non-UTF-8 playlists (e.g. cp1252 `.m3u`) are read and written back in their own
+encoding. A report is
 written to `_replaced_recordings/report-YYYY-MM-DD-HHMMSS.md`.
 Ctrl-C while moving stops cleanly: playlists for files already moved are still
 fixed and the report is still written. A song moves with its `.lrc` or not at

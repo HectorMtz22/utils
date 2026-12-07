@@ -102,11 +102,15 @@ def build_plan(tracks):
         if name_key(t):
             by_key.setdefault(name_key(t), []).append(t)
     for rec in (t for t in tracks if t.kind == "recording"):
-        tidal = by_isrc.get(rec.isrc.upper()) if rec.isrc else None
+        isrc = rec.isrc.upper()
+        tidal = by_isrc.get(isrc) if isrc else None
+        # both sides tagged with different ISRCs = a different recording (live, remix, remaster)
+        same_name = [t for t in by_key.get(name_key(rec), [])
+                     if not (isrc and t.isrc and t.isrc.upper() != isrc)]
         if tidal:
             plan.exact.append(Match(rec, tidal, "isrc"))
-        elif name_key(rec) and name_key(rec) in by_key:
-            closest = min(by_key[name_key(rec)], key=lambda t: abs(t.duration - rec.duration))
+        elif same_name:
+            closest = min(same_name, key=lambda t: abs(t.duration - rec.duration))
             plan.by_name.append(Match(rec, closest, "name"))
         else:
             plan.no_copy.append(rec)
@@ -279,14 +283,25 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     return "\n".join(lines)
 
 
+def decode_playlist(raw):
+    """(text, encoding): UTF-8, else legacy cp1252 (old .m3u), else latin-1, which never fails."""
+    for encoding in ("utf-8", "cp1252"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("latin-1"), "latin-1"
+
+
 def _read(path):
-    with open(path, encoding="utf-8", newline="") as f:
-        return f.read()
+    with open(path, "rb") as f:
+        return decode_playlist(f.read())
 
 
-def _write(path, text):
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
+def _write(path, text, encoding="utf-8"):
+    data = text.encode(encoding)  # before opening: an unencodable path must not truncate the file
+    with open(path, "wb") as f:
+        f.write(data)
 
 
 def _print_header(root, plan, n_recordings):
@@ -301,7 +316,7 @@ def _print_header(root, plan, n_recordings):
 def _dead_by_playlist(playlists, root):
     dead = {}
     for p in playlists:
-        found = dead_entries(_read(p), os.path.dirname(p))
+        found = dead_entries(_read(p)[0], os.path.dirname(p))
         if found:
             dead[os.path.relpath(p, root)] = found
     return dead
@@ -312,11 +327,11 @@ def _fix_playlists(playlists, moved, root):
     changes, errors = {}, []
     for i, p in enumerate(playlists):
         try:
-            text = _read(p)
+            text, encoding = _read(p)
             new, count = rewrite_playlist(text, os.path.dirname(p), moved)
             if count:
-                _write(p + ".bak", text)  # always this run's "before", so the undo advice holds
-                _write(p, new)
+                _write(p + ".bak", text, encoding)  # always this run's "before", so the undo advice holds
+                _write(p, new, encoding)
                 changes[p] = count
         except KeyboardInterrupt:
             print("\n⚠ Stopped by user — leaving the remaining playlists unchanged")
@@ -352,7 +367,7 @@ def _preview_changes(playlists, matches):
     moved = {m.recording.path: m.tidal.path for m in matches}
     changes = {}
     for p in playlists:
-        count = rewrite_playlist(_read(p), os.path.dirname(p), moved)[1]
+        count = rewrite_playlist(_read(p)[0], os.path.dirname(p), moved)[1]
         if count:
             changes[p] = count
     return changes

@@ -102,10 +102,24 @@ def test_build_plan_name_match_when_no_isrc():
     assert rr.build_plan([r, t]).by_name == [rr.Match(r, t, "name")]
 
 
-def test_build_plan_name_falls_back_when_isrc_unmatched():
+def test_build_plan_name_falls_back_when_tidal_has_no_isrc():
     r = rec("r.flac", isrc="AAA", artist="A", title="X")
-    t = tidal("t.flac", isrc="BBB", artist="A", title="X")
+    t = tidal("t.flac", artist="A", title="X")
     assert rr.build_plan([r, t]).by_name == [rr.Match(r, t, "name")]
+
+
+def test_build_plan_different_isrcs_never_name_match():
+    r = rec("r.flac", isrc="AAA", artist="A", title="Song (Live)")
+    t = tidal("t.flac", isrc="BBB", artist="A", title="Song")
+    plan = rr.build_plan([r, t])
+    assert plan.by_name == [] and plan.no_copy == [r]
+
+
+def test_build_plan_name_match_skips_tidal_with_conflicting_isrc():
+    r = rec("r.flac", isrc="AAA", artist="A", title="X", duration=60.0)
+    conflicting = tidal("t1.flac", isrc="BBB", artist="A", title="X", duration=60.0)
+    unknown = tidal("t2.flac", artist="A", title="X", duration=90.0)
+    assert rr.build_plan([r, conflicting, unknown]).by_name == [rr.Match(r, unknown, "name")]
 
 
 def test_build_plan_name_prefers_closest_duration():
@@ -519,3 +533,45 @@ def test_main_apply_second_run_backs_up_current_playlist(tmp_path):
     playlist.write_text("Mine.flac\nRec/a.flac\n", encoding="utf-8")
     rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y")
     assert (root / "list.m3u.bak").read_text() == "Mine.flac\nRec/a.flac\n"
+
+
+def _cp1252_playlist(root):
+    playlist = root / "list.m3u"
+    playlist.write_bytes("#EXTINF:1,Beyoncé\nRec/a.flac\n".encode("cp1252"))
+    return playlist
+
+
+def test_main_preview_reads_legacy_cp1252_playlist(tmp_path, capsys):
+    root, rec, _ = _library(tmp_path)
+    _cp1252_playlist(root)
+    assert rr.main(["--music-dir", str(root)], ask=_answers()) == 0
+    assert "- list.m3u: 1 line(s)" in capsys.readouterr().out
+
+
+def test_main_apply_rewrites_legacy_playlist_in_its_own_encoding(tmp_path):
+    root, rec, _ = _library(tmp_path)
+    playlist = _cp1252_playlist(root)
+    original = playlist.read_bytes()
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert playlist.read_bytes() == "#EXTINF:1,Beyoncé\nTidal/a.flac\n".encode("cp1252")
+    assert (root / "list.m3u.bak").read_bytes() == original
+
+
+def test_read_playlist_falls_back_to_latin1_for_bytes_cp1252_lacks():
+    raw = b"Caf\x81.flac\n"  # 0x81 is undefined in cp1252
+    assert rr.decode_playlist(raw) == (raw.decode("latin-1"), "latin-1")
+
+
+def test_read_playlist_prefers_utf8():
+    assert rr.decode_playlist("Beyoncé\n".encode("utf-8")) == ("Beyoncé\n", "utf-8")
+
+
+def test_main_apply_keeps_legacy_playlist_intact_if_new_path_needs_other_encoding(tmp_path):
+    root, rec, _ = _library(tmp_path)
+    os.rename(root / "Tidal" / "a.flac", root / "Tidal" / "日本.flac")
+    playlist = _cp1252_playlist(root)
+    original = playlist.read_bytes()
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert playlist.read_bytes() == original
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "## Playlists not updated\n- list.m3u:" in report
