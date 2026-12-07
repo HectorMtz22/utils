@@ -2,7 +2,9 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from dataclasses import dataclass, field
 
@@ -208,10 +210,21 @@ def move_to_trash(path, root, with_lrc=True):
         if target and os.path.lexists(target):
             raise FileExistsError(f"already in trash: {os.path.relpath(target, root)}")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    shutil.move(path, dest)
+    # the .lrc goes first, so the recording's own move is the last step: either both moved or neither
     if has_lrc:
         shutil.move(lrc, lrc_dest)
+    try:
+        shutil.move(path, dest)
+    except BaseException:  # also Ctrl-C: put the .lrc back before giving up
+        if has_lrc:
+            shutil.move(lrc_dest, lrc)
+        raise
     return dest
+
+
+def _in_trash(path, root):
+    dest = os.path.join(root, TRASH_DIR, os.path.relpath(path, root))
+    return not os.path.lexists(path) and os.path.lexists(dest)
 
 
 def _mmss(seconds):
@@ -367,20 +380,40 @@ def _move_all(approved, root):
     """Move approved recordings. Returns (done, failed, not_reached); Ctrl-C stops the loop."""
     done, failed = [], []
     print(f"\nReplacing {_plural(len(approved), 'recording')}...")
-    for i, m in enumerate(approved):
-        rel = os.path.relpath(m.recording.path, root)
-        try:
-            move_to_trash(m.recording.path, root)
-        except KeyboardInterrupt:
-            print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
-            return done, failed, approved[i:]
-        except OSError as e:
-            print(f"  ✗ Could not move {rel}: {e}")
-            failed.append((m, str(e)))
-        else:
-            print(f"  ✓ {rel}")
-            done.append(m)
+    try:
+        for m in approved:
+            rel = os.path.relpath(m.recording.path, root)
+            try:
+                move_to_trash(m.recording.path, root)
+            except OSError as e:
+                failed.append((m, str(e)))
+                print(f"  ✗ Could not move {rel}: {e}")
+            else:
+                done.append(m)
+                print(f"  ✓ {rel}")
+    except KeyboardInterrupt:
+        # Ctrl-C can land anywhere in the loop: trust the disk, not the lists, for what moved
+        reached = {id(m) for m in done} | {id(m) for m, _ in failed}
+        rest = [m for m in approved if id(m) not in reached]
+        done += [m for m in rest if _in_trash(m.recording.path, root)]
+        not_reached = [m for m in rest if not _in_trash(m.recording.path, root)]
+        print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
+        return done, failed, not_reached
     return done, failed, []
+
+
+@contextmanager
+def _ignore_ctrl_c():
+    """Finishing up (playlists, report) is short and must not be cut in half."""
+    try:
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except ValueError:  # not the main thread: nothing to change
+        old = None
+    try:
+        yield
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGINT, old)
 
 
 def _preview_changes(playlists, matches):
@@ -417,16 +450,17 @@ def _apply(root, plan, playlists, ask):
     done, failed, not_reached = _move_all(approved, root)
     declined += not_reached
     moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
-    changes = _fix_playlists(playlists, moved, root)
-    removed_refs = broken_by_removal(playlists, [m.recording.path for m in done if not m.tidal])
-    emptied, removed_refs = split_emptied(removed_refs)
-    deleted = _delete_playlists(emptied, root, removed_refs)
-    report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed,
-                           removed_refs=removed_refs, deleted_playlists=deleted)
-    name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
-    path = os.path.join(root, TRASH_DIR, name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    _write(path, report)
+    with _ignore_ctrl_c():
+        changes = _fix_playlists(playlists, moved, root)
+        removed_refs = broken_by_removal(playlists, [m.recording.path for m in done if not m.tidal])
+        emptied, removed_refs = split_emptied(removed_refs)
+        deleted = _delete_playlists(emptied, root, removed_refs)
+        report = render_report(done, declined, plan, changes, dead, root, applied=True,
+                               failed=failed, removed_refs=removed_refs, deleted_playlists=deleted)
+        name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
+        path = os.path.join(root, TRASH_DIR, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _write(path, report)
     skipped = f", {len(failed)} could not be moved" if failed else ""
     n_replaced = len(moved)
     counts = f"Replaced {n_replaced}"

@@ -38,7 +38,8 @@ one), `q` stop and decline the rest. Approved recordings
 as `<playlist>.bak`). A report is written to
 `_replaced_recordings/report-YYYY-MM-DD-HHMMSS.md`.
 Ctrl-C while moving stops cleanly: playlists for files already moved are still
-fixed and the report is still written.
+fixed and the report is still written. A recording and its `.lrc` move
+together: if either can't be moved, both stay where they are.
 
 The `.lrc` moves with its recording, so the Tidal copy may lack lyrics: run
 `uv run python lyrics_on_nas.py` afterwards to fetch them.

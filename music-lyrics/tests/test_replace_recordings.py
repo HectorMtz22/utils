@@ -1,4 +1,6 @@
 import pytest
+import shutil
+import signal
 import os
 import re
 import unicodedata
@@ -622,3 +624,101 @@ def test_main_default_mode_never_deletes_playlists(tmp_path):
     (root / "Rec" / "b.flac").write_bytes(b"")  # unreadable: kind other, untouched
     assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
     assert playlist.exists()
+
+
+# ---------------------------------------------------------------------------
+# Moves are all-or-nothing, and Ctrl-C at any point is handled
+# ---------------------------------------------------------------------------
+
+def _song_with_lrc(tmp_path):
+    song = tmp_path / "Rec" / "a.flac"
+    song.parent.mkdir()
+    song.write_bytes(b"x")
+    (tmp_path / "Rec" / "a.lrc").write_text("lyrics")
+    return song, tmp_path / "Rec" / "a.lrc"
+
+
+def test_move_to_trash_lrc_failure_leaves_recording_in_place(tmp_path, monkeypatch):
+    song, lrc = _song_with_lrc(tmp_path)
+    real = shutil.move
+
+    def locked_lrc(src, dst):
+        if str(src).endswith(".lrc"):
+            raise PermissionError("locked")
+        return real(src, dst)
+
+    monkeypatch.setattr(rr.shutil, "move", locked_lrc)
+    with pytest.raises(PermissionError):
+        rr.move_to_trash(str(song), str(tmp_path))
+    assert song.exists() and lrc.exists()
+    assert not (tmp_path / rr.TRASH_DIR / "Rec" / "a.flac").exists()
+
+
+@pytest.mark.parametrize("exc", [PermissionError("locked"), KeyboardInterrupt()])
+def test_move_to_trash_recording_failure_puts_lrc_back(tmp_path, monkeypatch, exc):
+    song, lrc = _song_with_lrc(tmp_path)
+    real = shutil.move
+
+    def failing_flac(src, dst):
+        if str(src) == str(song):
+            raise exc
+        return real(src, dst)
+
+    monkeypatch.setattr(rr.shutil, "move", failing_flac)
+    with pytest.raises(type(exc)):
+        rr.move_to_trash(str(song), str(tmp_path))
+    assert song.exists() and lrc.read_text() == "lyrics"
+    assert not (tmp_path / rr.TRASH_DIR / "Rec" / "a.lrc").exists()
+
+
+def test_main_apply_ctrl_c_right_after_a_move_counts_it_as_moved(tmp_path, capsys, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    real = rr.move_to_trash
+
+    def interrupted_after(path, root_, **kw):
+        real(path, root_, **kw)
+        raise KeyboardInterrupt  # file already moved, but _move_all never saw it return
+
+    monkeypatch.setattr(rr, "move_to_trash", interrupted_after)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert not os.path.exists(rec)
+    assert playlist.read_text() == "Tidal/a.flac\n"
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "- Replaced: 1\n" in report and "## Kept — declined\n(none)" in report
+
+
+def test_main_apply_ctrl_c_between_moves_still_finishes(tmp_path, capsys, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    make_flac(root / "Rec" / "b.flac", artist="A", title="U", isrc="X2", musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / "b.flac", vendor=TIDAL_VENDOR, artist="A", title="U",
+              isrc="X2", upc="u")
+    playlist.write_text("Rec/a.flac\nRec/b.flac\n", encoding="utf-8")
+    real_print = print
+
+    def print_then_stop(*args, **kw):
+        real_print(*args, **kw)
+        if args and str(args[0]).startswith("  ✓ "):
+            raise KeyboardInterrupt  # Ctrl-C lands on the progress line, outside the move
+
+    monkeypatch.setattr("builtins.print", print_then_stop)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert not os.path.exists(rec) and (root / "Rec" / "b.flac").exists()
+    assert playlist.read_text() == "Tidal/a.flac\nRec/b.flac\n"
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "- Replaced: 1\n" in report and "## Kept — declined\n- Rec/b.flac" in report
+
+
+def test_main_apply_ignores_ctrl_c_while_finishing_up(tmp_path, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    seen = []
+    real = rr._fix_playlists
+
+    def spy(*args):
+        seen.append(signal.getsignal(signal.SIGINT))
+        return real(*args)
+
+    monkeypatch.setattr(rr, "_fix_playlists", spy)
+    before = signal.getsignal(signal.SIGINT)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert seen == [signal.SIG_IGN]
+    assert signal.getsignal(signal.SIGINT) is before
