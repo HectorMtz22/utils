@@ -45,7 +45,7 @@ Ctrl-C after the prompts never cuts a step in half: while moving, it stops after
 the current song (which moves with its `.lrc` or not at all); while updating
 playlists, it stops after the current playlist. Either way, playlists for the
 files already moved are fixed and the report is still written, however many
-times you press it (Ctrl-\\ quits at once). A playlist that can't be updated is
+times you press it (Ctrl-\ quits at once). A playlist that can't be updated is
 listed in the report instead of stopping it.
 
 The `.lrc` moves with its recording, so the Tidal copy may lack lyrics: run
