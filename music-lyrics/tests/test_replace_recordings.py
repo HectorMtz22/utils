@@ -522,9 +522,11 @@ def test_confirm_all_in_exact_section_still_asks_removals(tmp_path):
 def test_broken_by_removal_counts_entries_per_playlist(tmp_path):
     (tmp_path / "a.m3u").write_text("#EXTM3U\nRec/b.flac\nRec/c.flac\n", encoding="utf-8")
     (tmp_path / "b.m3u").write_text("Rec/c.flac\n", encoding="utf-8")
-    playlists = [str(tmp_path / "a.m3u"), str(tmp_path / "b.m3u")]
-    found = rr.broken_by_removal(playlists, [str(tmp_path / "Rec" / "b.flac")])
-    assert found == {str(tmp_path / "a.m3u"): 1}
+    (tmp_path / "c.m3u").write_text("#EXTM3U\nRec/b.flac\nRec/b.flac\n", encoding="utf-8")
+    playlists = [str(tmp_path / n) for n in ("a.m3u", "b.m3u", "c.m3u", "gone.m3u")]
+    refs, emptied = rr.broken_by_removal(playlists, [str(tmp_path / "Rec" / "b.flac")])
+    assert refs == {str(tmp_path / "a.m3u"): 1}  # gone.m3u can't be read: skipped, no crash
+    assert emptied == {str(tmp_path / "c.m3u"): 2}
 
 
 def _mixed_library(tmp_path):
@@ -683,22 +685,6 @@ def test_main_apply_ctrl_c_between_moves_still_finishes(tmp_path, capsys, monkey
     assert "- Replaced: 1\n" in report and "## Kept — not reached (stopped)\n- Rec/b.flac" in report
 
 
-def test_main_apply_ignores_ctrl_c_while_finishing_up(tmp_path, monkeypatch):
-    root, rec, playlist = _library(tmp_path)
-    seen = []
-    real = rr._fix_playlists
-
-    def spy(*args):
-        seen.append(signal.getsignal(signal.SIGINT))
-        return real(*args)
-
-    monkeypatch.setattr(rr, "_fix_playlists", spy)
-    before = signal.getsignal(signal.SIGINT)
-    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
-    assert seen == [signal.SIG_IGN]
-    assert signal.getsignal(signal.SIGINT) is before
-
-
 @pytest.mark.parametrize("exc", [PermissionError, KeyboardInterrupt])
 def test_move_to_trash_puts_audio_back_if_lrc_move_fails(tmp_path, monkeypatch, exc):
     song = tmp_path / "Rec" / "a.flac"
@@ -795,3 +781,104 @@ def test_main_apply_keeps_legacy_playlist_intact_if_new_path_needs_other_encodin
     assert playlist.read_bytes() == original
     report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
     assert "## Playlists not updated\n- list.m3u:" in report
+
+
+# ---------------------------------------------------------------------------
+# Real Ctrl-C (SIGINT) during --apply: noted, acted on between steps
+# ---------------------------------------------------------------------------
+
+def _ctrl_c():
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def _two_song_library(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    (root / "Rec" / "a.lrc").write_text("lyrics")
+    make_flac(root / "Rec" / "b.flac", artist="A", title="U", isrc="X2", musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / "b.flac", vendor=TIDAL_VENDOR, artist="A", title="U",
+              isrc="X2", upc="u")
+    playlist.write_text("Rec/a.flac\nRec/b.flac\n", encoding="utf-8")
+    return root, rec, playlist
+
+
+def test_ctrl_c_mid_move_finishes_that_song_then_stops(tmp_path, capsys, monkeypatch):
+    root, rec, playlist = _two_song_library(tmp_path)
+    real = rr.shutil.move
+
+    def ctrl_c_on_first_audio(src, dst):
+        result = real(src, dst)
+        if src == rec:
+            _ctrl_c()  # between the audio and its .lrc
+        return result
+
+    monkeypatch.setattr(rr.shutil, "move", ctrl_c_on_first_audio)
+    before = signal.getsignal(signal.SIGINT)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    trash = root / rr.TRASH_DIR
+    assert (trash / "Rec" / "a.flac").exists() and (trash / "Rec" / "a.lrc").exists()
+    assert (root / "Rec" / "b.flac").exists()
+    assert playlist.read_text() == "Tidal/a.flac\nRec/b.flac\n"
+    report = next(trash.glob("report-*.md")).read_text()
+    assert "## Kept — not reached (stopped)\n- Rec/b.flac" in report
+    assert "stopping after the current file" in capsys.readouterr().out
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_ctrl_c_pressed_repeatedly_still_fixes_playlists_and_reports(tmp_path, monkeypatch):
+    root, rec, playlist = _two_song_library(tmp_path)
+    real = rr.move_to_trash
+
+    def mashing(path, root_, **kw):
+        result = real(path, root_, **kw)
+        _ctrl_c(); _ctrl_c(); _ctrl_c()
+        return result
+
+    monkeypatch.setattr(rr, "move_to_trash", mashing)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert playlist.read_text() == "Tidal/a.flac\nRec/b.flac\n"
+    assert list((root / rr.TRASH_DIR).glob("report-*.md"))
+
+
+def test_ctrl_c_while_fixing_playlists_stops_after_the_current_one(tmp_path, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    second = root / "z.m3u"
+    second.write_text("Rec/a.flac\n", encoding="utf-8")
+    real = rr._write
+
+    def ctrl_c_mid_playlist(path, text, encoding="utf-8"):
+        if path.endswith("list.m3u.bak"):
+            _ctrl_c()  # after the backup, before the playlist itself is written
+        return real(path, text, encoding)
+
+    monkeypatch.setattr(rr, "_write", ctrl_c_mid_playlist)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    assert playlist.read_text() == "Tidal/a.flac\n"  # the one in progress is finished
+    assert second.read_text() == "Rec/a.flac\n"
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "## Playlists not updated\n- z.m3u: stopped by user" in report
+
+
+def test_main_all_recordings_playlist_vanishing_before_delete_still_reports(tmp_path, monkeypatch):
+    root, rec, solo, playlist, solo_list, mix_list = _mixed_library(tmp_path)
+    real = rr.move_to_trash
+
+    def vanished(path, root_, **kw):
+        if path.endswith(".m3u"):
+            os.remove(path)  # e.g. a sync client removed it
+            raise FileNotFoundError(path)
+        return real(path, root_, **kw)
+
+    monkeypatch.setattr(rr, "move_to_trash", vanished)
+    args = ["--all-recordings", "--apply", "--music-dir", str(root)]
+    assert rr.main(args, ask=lambda p="": "y") == 0
+    report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
+    assert "- solo.m3u: 1 line(s)" in report
+
+
+def test_main_all_recordings_deleted_playlist_takes_its_bak(tmp_path):
+    root, rec, solo, playlist, solo_list, mix_list = _mixed_library(tmp_path)
+    (root / "solo.m3u.bak").write_text("older\n", encoding="utf-8")
+    args = ["--all-recordings", "--apply", "--music-dir", str(root)]
+    assert rr.main(args, ask=lambda p="": "y") == 0
+    assert not (root / "solo.m3u.bak").exists()
+    assert (root / rr.TRASH_DIR / "solo.m3u.bak").read_text() == "older\n"

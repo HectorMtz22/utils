@@ -164,20 +164,19 @@ def _entries(playlist):
 
 
 def broken_by_removal(playlists, removed):
-    """{playlist: entry count} for entries pointing at removed (not replaced) recordings."""
+    """({playlist: count} with some entries pointing at removed recordings,
+    {playlist: count} with nothing else). Unreadable playlists are skipped."""
     gone = {unicodedata.normalize("NFC", p) for p in removed}
-    found = {}
+    refs, emptied = {}, {}
     for p in playlists:
-        count = sum(1 for e in _entries(p) if _resolve(e, os.path.dirname(p)) in gone)
+        try:
+            entries = _entries(p)
+        except OSError:
+            continue
+        count = sum(1 for e in entries if _resolve(e, os.path.dirname(p)) in gone)
         if count:
-            found[p] = count
-    return found
-
-
-def split_emptied(removed_refs):
-    """(playlists left with only removed songs, the rest) from broken_by_removal's result."""
-    emptied = [p for p, n in removed_refs.items() if n == len(_entries(p))]
-    return emptied, {p: n for p, n in removed_refs.items() if p not in emptied}
+            (emptied if count == len(entries) else refs)[p] = count
+    return refs, emptied
 
 
 def find_playlists(root):
@@ -379,10 +378,14 @@ def _dead_by_playlist(playlists, root):
     return dead
 
 
-def _fix_playlists(playlists, moved, root):
+def _fix_playlists(playlists, moved, root, stop=lambda: False):
     """Returns (changes, errors); a bad playlist or Ctrl-C never stops the report being written."""
     changes, errors = {}, []
     for i, p in enumerate(playlists):
+        if stop():
+            print("\n⚠ Stopped by user — leaving the remaining playlists unchanged")
+            errors += [(q, "stopped by user") for q in playlists[i:]]
+            break
         try:
             text, encoding = _read(p)
             new, count = rewrite_playlist(text, os.path.dirname(p), moved)
@@ -400,12 +403,16 @@ def _fix_playlists(playlists, moved, root):
     return changes, errors
 
 
-def _move_all(approved, root):
-    """Move approved recordings. Returns (done, failed, not_reached); Ctrl-C stops the loop."""
+def _move_all(approved, root, stop=lambda: False):
+    """Move approved recordings. Returns (done, failed, not_reached); stop() is checked
+    between files, and a raw Ctrl-C (no handler installed) also stops the loop."""
     done, failed = [], []
     print(f"\nReplacing {_plural(len(approved), 'recording')}...")
     try:
-        for m in approved:
+        for i, m in enumerate(approved):
+            if stop():
+                print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
+                return done, failed, approved[i:]
             rel = os.path.relpath(m.recording.path, root)
             try:
                 move_to_trash(m.recording.path, root)
@@ -426,15 +433,32 @@ def _move_all(approved, root):
     return done, failed, []
 
 
+class _CtrlC:
+    """SIGINT handler for --apply after the prompts: Ctrl-C never cuts a step in half (a song
+    and its .lrc, a playlist write, the report). It is noted, and the loop stops before its
+    next step. Ctrl-\\ still quits at once."""
+
+    def __init__(self):
+        self.requested, self.message = False, ""
+
+    def phase(self, message):
+        self.requested, self.message = False, message
+
+    def __call__(self, signum, frame):
+        if not self.requested:
+            print(f"\n⚠ Ctrl-C: {self.message}")
+        self.requested = True
+
+
 @contextmanager
-def _ignore_ctrl_c():
-    """Finishing up (playlists, report) is short and must not be cut in half."""
+def _handle_ctrl_c():
+    handler = _CtrlC()
     try:
-        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    except ValueError:  # not the main thread: nothing to change
+        old = signal.signal(signal.SIGINT, handler)
+    except ValueError:  # not the main thread: Ctrl-C isn't delivered here anyway
         old = None
     try:
-        yield
+        yield handler
     finally:
         if old is not None:
             signal.signal(signal.SIGINT, old)
@@ -451,16 +475,22 @@ def _preview_changes(playlists, matches):
 
 
 def _delete_playlists(emptied, root, removed_refs):
-    """Move playlists that only held removed songs to the trash; a failure keeps it as broken."""
+    """Move playlists that only held removed songs (and their .bak) to the trash;
+    one that can't be moved is listed as broken instead."""
     deleted = []
-    for p in emptied:
+    for p, count in emptied.items():
         try:
             move_to_trash(p, root, with_lrc=False)
         except OSError as e:
             print(f"  ✗ Could not delete playlist {os.path.relpath(p, root)}: {e}")
-            removed_refs[p] = len(_entries(p))
-        else:
-            deleted.append(p)
+            removed_refs[p] = count
+            continue
+        deleted.append(p)
+        if os.path.exists(p + ".bak"):
+            try:
+                move_to_trash(p + ".bak", root, with_lrc=False)
+            except OSError as e:
+                print(f"  ✗ Could not move {os.path.relpath(p, root)}.bak: {e}")
     return deleted
 
 
@@ -471,12 +501,16 @@ def _apply(root, plan, playlists, ask):
         print("\nCancelled — nothing changed.")
         return 1
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
-    done, failed, not_reached = _move_all(approved, root)
-    moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
-    with _ignore_ctrl_c():
-        changes, playlist_errors = _fix_playlists(playlists, moved, root)
-        removed_refs = broken_by_removal(playlists, [m.recording.path for m in done if not m.tidal])
-        emptied, removed_refs = split_emptied(removed_refs)
+    with _handle_ctrl_c() as ctrl_c:
+        ctrl_c.phase("stopping after the current file, then fixing playlists and writing the report")
+        done, failed, not_reached = _move_all(approved, root, stop=lambda: ctrl_c.requested)
+        moved = {m.recording.path: m.tidal.path for m in done if m.tidal}
+        ctrl_c.phase("stopping after the current playlist, then writing the report")
+        changes, playlist_errors = _fix_playlists(playlists, moved, root,
+                                                  stop=lambda: ctrl_c.requested)
+        ctrl_c.phase("writing the report first, one moment")
+        removed_refs, emptied = broken_by_removal(
+            playlists, [m.recording.path for m in done if not m.tidal])
         deleted = _delete_playlists(emptied, root, removed_refs)
         report = render_report(done, declined, plan, changes, dead, root, applied=True,
                                failed=failed, not_reached=not_reached,
@@ -527,8 +561,7 @@ def main(argv=None, ask=input):
         return _apply(root, plan, playlists, ask)
     matches = plan.exact + plan.by_name + plan.remove
     print()
-    removed_refs = broken_by_removal(playlists, [m.recording.path for m in plan.remove])
-    emptied, removed_refs = split_emptied(removed_refs)
+    removed_refs, emptied = broken_by_removal(playlists, [m.recording.path for m in plan.remove])
     print(render_report(matches, [], plan, _preview_changes(playlists, matches),
                         _dead_by_playlist(playlists, root), root, applied=False,
                         removed_refs=removed_refs, deleted_playlists=emptied))
