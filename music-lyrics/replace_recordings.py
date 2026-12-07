@@ -102,11 +102,15 @@ def build_plan(tracks):
         if name_key(t):
             by_key.setdefault(name_key(t), []).append(t)
     for rec in (t for t in tracks if t.kind == "recording"):
-        tidal = by_isrc.get(rec.isrc.upper()) if rec.isrc else None
+        isrc = rec.isrc.upper()
+        tidal = by_isrc.get(isrc) if isrc else None
+        # both sides tagged with different ISRCs = a different recording (live, remix, remaster)
+        same_name = [t for t in by_key.get(name_key(rec), [])
+                     if not (isrc and t.isrc and t.isrc.upper() != isrc)]
         if tidal:
             plan.exact.append(Match(rec, tidal, "isrc"))
-        elif name_key(rec) and name_key(rec) in by_key:
-            closest = min(by_key[name_key(rec)], key=lambda t: abs(t.duration - rec.duration))
+        elif same_name:
+            closest = min(same_name, key=lambda t: abs(t.duration - rec.duration))
             plan.by_name.append(Match(rec, closest, "name"))
         else:
             plan.no_copy.append(rec)
@@ -182,7 +186,11 @@ def move_to_trash(path, root):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     shutil.move(path, dest)
     if has_lrc:
-        shutil.move(lrc, lrc_dest)
+        try:
+            shutil.move(lrc, lrc_dest)
+        except BaseException:
+            shutil.move(dest, path)  # all or nothing: never report a half-moved song as kept
+            raise
     return dest
 
 
@@ -239,7 +247,8 @@ def _section(title, lines):
     return [f"## {title}", *(lines or ["(none)"]), ""]
 
 
-def render_report(approved, declined, plan, playlist_changes, dead, root, applied, failed=()):
+def render_report(approved, declined, plan, playlist_changes, dead, root, applied, failed=(),
+                  not_reached=(), playlist_errors=()):
     rel = lambda p: _rel(p, root)
     by_folder = {}
     for m in approved:
@@ -253,6 +262,7 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
         f"- Kept, no Tidal copy: {len(plan.no_copy)}",
         f"- Kept, uncertain: {len(plan.uncertain)}",
         f"- Kept, declined: {len(declined)}",
+        f"- Kept, not reached (stopped): {len(not_reached)}",
     ]
     lines = [f"# Replace recordings report - {datetime.now():%Y-%m-%d %H:%M}", ""]
     lines += _section("Summary", summary)
@@ -261,9 +271,11 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     lines += _section("Albums affected", albums)
     lines += _section("Playlists updated", [
         f"- {rel(p)}: {n} line(s)" for p, n in sorted(playlist_changes.items())])
+    lines += _section("Playlists not updated", [f"- {rel(p)}: {error}" for p, error in playlist_errors])
     lines += _section("Kept — no Tidal copy", [f"- {rel(t.path)}" for t in plan.no_copy])
     lines += _section("Kept — uncertain", [f"- {rel(t.path)}" for t in plan.uncertain])
     lines += _section("Kept — declined", [f"- {rel(m.recording.path)}" for m in declined])
+    lines += _section("Kept — not reached (stopped)", [f"- {rel(m.recording.path)}" for m in not_reached])
     lines += _section("Kept — could not move", [
         f"- {rel(m.recording.path)}: {error}" for m, error in failed])
     lines += _section("Already broken playlist entries", [
@@ -271,14 +283,25 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     return "\n".join(lines)
 
 
+def decode_playlist(raw):
+    """(text, encoding): UTF-8, else legacy cp1252 (old .m3u), else latin-1, which never fails."""
+    for encoding in ("utf-8", "cp1252"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("latin-1"), "latin-1"
+
+
 def _read(path):
-    with open(path, encoding="utf-8", newline="") as f:
-        return f.read()
+    with open(path, "rb") as f:
+        return decode_playlist(f.read())
 
 
-def _write(path, text):
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(text)
+def _write(path, text, encoding="utf-8"):
+    data = text.encode(encoding)  # before opening: an unencodable path must not truncate the file
+    with open(path, "wb") as f:
+        f.write(data)
 
 
 def _print_header(root, plan, n_recordings):
@@ -293,23 +316,31 @@ def _print_header(root, plan, n_recordings):
 def _dead_by_playlist(playlists, root):
     dead = {}
     for p in playlists:
-        found = dead_entries(_read(p), os.path.dirname(p))
+        found = dead_entries(_read(p)[0], os.path.dirname(p))
         if found:
             dead[os.path.relpath(p, root)] = found
     return dead
 
 
 def _fix_playlists(playlists, moved, root):
-    changes = {}
-    for p in playlists:
-        text = _read(p)
-        new, count = rewrite_playlist(text, os.path.dirname(p), moved)
-        if count:
-            if not os.path.exists(p + ".bak"):
-                _write(p + ".bak", text)
-            _write(p, new)
-            changes[p] = count
-    return changes
+    """Returns (changes, errors); a bad playlist or Ctrl-C never stops the report being written."""
+    changes, errors = {}, []
+    for i, p in enumerate(playlists):
+        try:
+            text, encoding = _read(p)
+            new, count = rewrite_playlist(text, os.path.dirname(p), moved)
+            if count:
+                _write(p + ".bak", text, encoding)  # always this run's "before", so the undo advice holds
+                _write(p, new, encoding)
+                changes[p] = count
+        except KeyboardInterrupt:
+            print("\n⚠ Stopped by user — leaving the remaining playlists unchanged")
+            errors += [(q, "stopped by user") for q in playlists[i:]]
+            break
+        except (OSError, UnicodeError) as e:
+            print(f"  ✗ Could not update {os.path.relpath(p, root)}: {e}")
+            errors.append((p, str(e)))
+    return changes, errors
 
 
 def _move_all(approved, root):
@@ -336,7 +367,7 @@ def _preview_changes(playlists, matches):
     moved = {m.recording.path: m.tidal.path for m in matches}
     changes = {}
     for p in playlists:
-        count = rewrite_playlist(_read(p), os.path.dirname(p), moved)[1]
+        count = rewrite_playlist(_read(p)[0], os.path.dirname(p), moved)[1]
         if count:
             changes[p] = count
     return changes
@@ -350,17 +381,19 @@ def _apply(root, plan, playlists, ask):
         return 1
     dead = _dead_by_playlist(playlists, root)  # before moving, so our moves don't count
     done, failed, not_reached = _move_all(approved, root)
-    declined += not_reached
     moved = {m.recording.path: m.tidal.path for m in done}
-    changes = _fix_playlists(playlists, moved, root)
-    report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed)
+    changes, playlist_errors = _fix_playlists(playlists, moved, root)
+    report = render_report(done, declined, plan, changes, dead, root, applied=True, failed=failed,
+                           not_reached=not_reached, playlist_errors=playlist_errors)
     name = f"report-{datetime.now():%Y-%m-%d-%H%M%S}.md"
     path = os.path.join(root, TRASH_DIR, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     _write(path, report)
     skipped = f", {len(failed)} could not be moved" if failed else ""
+    skipped += f", {len(not_reached)} not reached" if not_reached else ""
+    unfixed = f", {len(playlist_errors)} not updated" if playlist_errors else ""
     print(f"\n✓ Replaced {len(done)}, kept {len(declined)} you declined{skipped}, "
-          f"updated {len(changes)} playlist(s).")
+          f"updated {len(changes)} playlist(s){unfixed}.")
     print(f"→ Report: {path}")
     print(f"→ To undo: move files back from {os.path.join(root, TRASH_DIR)} "
           f"and restore the playlists from their .bak files.")
