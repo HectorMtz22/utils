@@ -1,4 +1,6 @@
 import pytest
+import struct
+import time
 import shutil
 import signal
 import os
@@ -1058,3 +1060,19 @@ def test_main_lists_the_library_only_once(tmp_path, monkeypatch):
     monkeypatch.setattr(rr, "_scandir", lambda p: listed.append(p) or real(p))
     assert rr.main(["--music-dir", str(root)], ask=_answers()) == 0
     assert listed.count(str(root)) == 1
+
+
+@pytest.mark.parametrize("comment", [
+    struct.pack("<I", 4) + b"Lavf" + struct.pack("<I", 0xFFFFFFFF),          # huge count, no entries
+    struct.pack("<I", 4) + b"Lavf" + struct.pack("<I", 1) + struct.pack("<I", 999) + b"a=b",
+    struct.pack("<I", 0xFFFF) + b"Lavf",                                     # vendor runs past the end
+])
+def test_read_track_corrupt_vorbis_comment_is_other_and_fast(tmp_path, comment):
+    streaminfo = bytes(10) + ((44100 << 44) | (1 << 41) | (15 << 36) | 44100).to_bytes(8, "big") + bytes(16)
+    data = (b"fLaC" + b"\x00" + len(streaminfo).to_bytes(3, "big") + streaminfo
+            + b"\x84" + len(comment).to_bytes(3, "big") + comment)
+    path = tmp_path / "bad.flac"
+    path.write_bytes(data)
+    start = time.perf_counter()
+    assert rr.read_track(str(path)).kind == "other"
+    assert time.perf_counter() - start < 1

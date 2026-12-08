@@ -42,14 +42,19 @@ def classify(vendor, keys):
 
 
 def _vorbis_comments(data):
-    """(vendor, {lowercase key: [values]}) from a VORBIS_COMMENT block."""
-    take = lambda pos: int.from_bytes(data[pos:pos + 4], "little")
-    size = take(0)
-    vendor, pos = data[4:4 + size].decode("utf-8", "replace"), 4 + size
-    count, pos, tags = take(pos), pos + 4, {}
+    """(vendor, {lowercase key: [values]}) from a VORBIS_COMMENT block. A length or count
+    that runs past the block is corrupt: ValueError, rather than looping on it."""
+    def take(pos, size):
+        if pos + size > len(data):
+            raise ValueError("corrupt VORBIS_COMMENT block")
+        return data[pos:pos + size]
+
+    size = int.from_bytes(take(0, 4), "little")
+    vendor, pos = take(4, size).decode("utf-8", "replace"), 4 + size
+    count, pos, tags = int.from_bytes(take(pos, 4), "little"), pos + 4, {}
     for _ in range(count):
-        size = take(pos)
-        key, _, value = data[pos + 4:pos + 4 + size].decode("utf-8", "replace").partition("=")
+        size = int.from_bytes(take(pos, 4), "little")
+        key, _, value = take(pos + 4, size).decode("utf-8", "replace").partition("=")
         tags.setdefault(key.lower(), []).append(value)
         pos += 4 + size
     return vendor, tags
