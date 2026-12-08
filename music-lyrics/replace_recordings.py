@@ -117,6 +117,7 @@ class Library:
     flacs: list
     playlists: list
     files: set  # every file path seen (NFC), so existence checks need no network call
+    paths: list = field(default_factory=list)  # every file path as listed (open these, not NFC)
 
 
 def _scandir(path):
@@ -129,7 +130,7 @@ def _scandir(path):
 
 def walk_library(root):
     """One walk of the library, skipping the trash; folders are listed WORKERS at a time."""
-    flacs, playlists, files, pending = [], [], set(), [root]
+    flacs, playlists, files, paths, pending = [], [], set(), [], [root]
     with ThreadPoolExecutor(WORKERS) as pool:
         while pending:
             listings, pending = list(pool.map(_scandir, pending)), []
@@ -148,12 +149,13 @@ def walk_library(root):
                     link = True
                 if not link:  # a link may dangle: leave it to the disk check
                     files.add(unicodedata.normalize("NFC", entry.path))
+                paths.append(entry.path)
                 name = entry.name.lower()
                 if name.endswith(".flac"):
                     flacs.append(entry.path)
                 elif name.endswith((".m3u", ".m3u8")):
                     playlists.append(entry.path)
-    return Library(sorted(flacs), sorted(playlists), files)
+    return Library(sorted(flacs), sorted(playlists), files, sorted(paths))
 
 
 def read_tracks(paths):
