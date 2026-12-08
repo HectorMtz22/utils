@@ -14,6 +14,11 @@ export MUSIC_DIR=/path/to/your/music   # default: /Volumes/music-library
 uv run python lyrics_on_nas.py
 ```
 
+It lists the library once (16 folders at a time) and knows which tracks already
+have a `.lrc` from that listing, reads FLAC tags without loading embedded cover
+art, and looks up 4 tracks at a time. Each track's output lines stay together.
+`_replaced_recordings/` (see below) is skipped.
+
 ## Replace recordings with Tidal copies
 
 `replace_recordings.py` finds songs you recorded with Audacity (FLACs written
