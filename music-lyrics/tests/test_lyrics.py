@@ -222,3 +222,86 @@ def test_main_skips_replace_recordings_trash(tmp_path, monkeypatch):
     monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: seen.append(p) or (None, None))
     lyrics_on_nas.main()
     assert seen == [str(tmp_path / "a.flac")]
+
+
+# ---------------------------------------------------------------------------
+# Speed over SMB: one listing, lean FLAC tags, lookups in parallel
+# ---------------------------------------------------------------------------
+
+import os
+import threading
+
+from mutagen.flac import FLAC, Picture
+
+from conftest import make_flac
+
+
+def test_main_knows_existing_lrc_from_the_listing(tmp_path, monkeypatch, capsys):
+    (tmp_path / "a.flac").write_bytes(b"")
+    (tmp_path / "a.lrc").write_text("[00:01]la")
+    (tmp_path / "b.mp3").write_bytes(b"")
+    monkeypatch.setattr(lyrics_on_nas, "MUSIC_DIR", str(tmp_path))
+    monkeypatch.setattr(lyrics_on_nas.os.path, "exists",
+                        lambda p: (_ for _ in ()).throw(AssertionError(f"disk check for {p}")))
+    seen = []
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: seen.append(p) or (None, None))
+    lyrics_on_nas.main()
+    assert seen == [str(tmp_path / "b.mp3")]
+    assert "✓ Ya existe: a.flac" in capsys.readouterr().out
+
+
+def test_get_tags_flac_skips_cover_art(tmp_path, monkeypatch):
+    path = make_flac(tmp_path / "a.flac", artist="Ana", title="Hola")
+    audio = FLAC(path)
+    pic = Picture()
+    pic.type, pic.mime, pic.data = 3, "image/jpeg", b"\xff" * 300_000
+    audio.add_picture(pic)
+    audio.save()
+    read, real_open = [], open
+
+    class Counting:
+        def __init__(self, f): self.f = f
+        def __enter__(self): return self
+        def __exit__(self, *a): self.f.close()
+        def __getattr__(self, name): return getattr(self.f, name)
+        def read(self, n=-1):
+            data = self.f.read(n); read.append(len(data)); return data
+        def readinto(self, b):
+            n = self.f.readinto(b); read.append(n or 0); return n
+
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: Counting(real_open(p, *a, **k)))
+    tags = lyrics_on_nas.get_tags(path)
+    monkeypatch.undo()
+    assert tags == ("Ana", "Hola")
+    assert sum(read) < 10_000
+
+
+def test_main_looks_up_songs_in_parallel_and_keeps_each_songs_lines_together(
+        tmp_path, monkeypatch, capsys):
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.flac").write_bytes(b"")
+    monkeypatch.setattr(lyrics_on_nas, "MUSIC_DIR", str(tmp_path))
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: ("Art", os.path.basename(p)[0]))
+    both_running = threading.Barrier(2, timeout=5)  # sequential lookups would time out here
+
+    def resolve(artist, title, say=print):
+        both_running.wait()
+        say(f"⚠ note for {title}")
+        return (f"[00:01]{title}", "lrclib") if title == "a" else (None, None)
+
+    monkeypatch.setattr(lyrics_on_nas, "resolve_synced", resolve)
+    lyrics_on_nas.main()
+    assert capsys.readouterr().out.splitlines() == [
+        "→ Buscando: Art - a", "⚠ note for a", "✓ Descargado (lrclib)",
+        "→ Buscando: Art - b", "⚠ note for b", "✗ No encontrado",
+    ]
+    assert (tmp_path / "a.lrc").read_text() == "[00:01]a"
+    assert not (tmp_path / "b.lrc").exists()
+
+
+def test_resolve_synced_sends_notes_to_say(monkeypatch):
+    monkeypatch.setattr(lyrics_on_nas, "fetch_lrclib", lambda a, t: (None, "plain"))
+    monkeypatch.setattr(lyrics_on_nas, "fetch_netease", lambda a, t: (None, None))
+    notes = []
+    assert lyrics_on_nas.resolve_synced("A", "T", say=notes.append) == (None, None)
+    assert notes == ["⚠ Solo letra plana en lrclib"]

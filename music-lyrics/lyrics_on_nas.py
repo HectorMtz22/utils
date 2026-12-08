@@ -1,10 +1,16 @@
 import os
 import re
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3
 
+from replace_recordings import read_flac_tags, walk_library
+
 MUSIC_DIR = os.environ.get("MUSIC_DIR", "/Volumes/music-library")
+LOOKUP_WORKERS = 4  # songs looked up at once: overlaps NAS and web waits, stays polite to the APIs
 
 NETEASE_HEADERS = {
     "Referer": "https://music.163.com",
@@ -34,9 +40,10 @@ def is_placeholder_lyric(text):
 def get_tags(filepath):
     try:
         if filepath.endswith(".flac"):
-            audio = FLAC(filepath)
-            artist = audio.get("artist", [""])[0]
-            title = audio.get("title", [""])[0]
+            found = read_flac_tags(filepath)  # skips cover art; None means use mutagen
+            tags = found[1] if found else FLAC(filepath)
+            artist = tags.get("artist", [""])[0]
+            title = tags.get("title", [""])[0]
         elif filepath.endswith(".mp3"):
             audio = ID3(filepath)
             artist = str(audio.get("TPE1", ""))
@@ -91,49 +98,52 @@ def fetch_netease(artist, title):
     except:
         return None, None
 
-def resolve_synced(artist, title):
+def resolve_synced(artist, title, say=print):
     synced, plain = fetch_lrclib(artist, title)
     if synced:
         return synced, "lrclib"
     if plain:
-        print("⚠ Solo letra plana en lrclib")
+        say("⚠ Solo letra plana en lrclib")
     synced, plain = fetch_netease(artist, title)
     if synced:
         return synced, "NetEase"
     if plain:
-        print("⚠ Solo letra plana en NetEase")
+        say("⚠ Solo letra plana en NetEase")
     return None, None
 
+def fetch_song(filepath):
+    """Look up and save one song's lyrics; returns its output lines, so songs looked up at
+    the same time don't print over each other."""
+    file = os.path.basename(filepath)
+    artist, title = get_tags(filepath)
+    if not artist or not title:
+        return [f"✗ Sin tags: {file}"]
+    clean = clean_title(title)
+    lines = [f"→ Buscando: {artist} - {clean}"]
+    synced, source = resolve_synced(artist, clean, say=lines.append)
+    if synced:
+        with open(os.path.splitext(filepath)[0] + ".lrc", "w", encoding="utf-8") as f:
+            f.write(synced)
+        lines.append(f"✓ Descargado ({source})")
+    else:
+        lines.append("✗ No encontrado")
+    return lines
+
 def main():
-    for root, dirs, files in os.walk(MUSIC_DIR):
-        dirs[:] = [d for d in dirs if d != "_replaced_recordings"]  # replace_recordings.py's trash
-        for file in files:
-            if not file.endswith((".flac", ".mp3")):
-                continue
-
-            filepath = os.path.join(root, file)
-            lrc_path = os.path.splitext(filepath)[0] + ".lrc"
-
-            if os.path.exists(lrc_path):
-                print(f"✓ Ya existe: {file}")
-                continue
-
-            artist, title = get_tags(filepath)
-            if not artist or not title:
-                print(f"✗ Sin tags: {file}")
-                continue
-
-            clean = clean_title(title)
-            print(f"→ Buscando: {artist} - {clean}")
-
-            synced, source = resolve_synced(artist, clean)
-
-            if synced:
-                with open(lrc_path, "w", encoding="utf-8") as f:
-                    f.write(synced)
-                print(f"✓ Descargado ({source})")
-            else:
-                print(f"✗ No encontrado")
+    library = walk_library(MUSIC_DIR)  # one parallel listing; skips replace_recordings.py's trash
+    songs = []
+    for filepath in library.paths:
+        file = os.path.basename(filepath)
+        if not file.endswith((".flac", ".mp3")):
+            continue
+        lrc = unicodedata.normalize("NFC", os.path.splitext(filepath)[0] + ".lrc")
+        if lrc in library.files:
+            print(f"✓ Ya existe: {file}")
+            continue
+        songs.append(filepath)
+    with ThreadPoolExecutor(LOOKUP_WORKERS) as pool:
+        for lines in pool.map(fetch_song, songs):  # in order, as each song finishes
+            print("\n".join(lines))
 
 if __name__ == "__main__":
     main()
