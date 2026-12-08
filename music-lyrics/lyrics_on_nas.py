@@ -1,5 +1,6 @@
 import os
 import re
+import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,6 +20,14 @@ NETEASE_HEADERS = {
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     ),
 }
+
+_track = threading.local()  # where the track being looked up in this thread collects its lines
+
+
+def warn(message):
+    """A warning from deep in a lookup: kept with its track's lines when in fetch_song."""
+    getattr(_track, "say", print)(message)
+
 
 def clean_title(title):
     title = re.sub(r'\(.*?\)', '', title)
@@ -63,9 +72,24 @@ def fetch_lrclib(artist, title):
         if r.status_code == 200:
             data = r.json()
             return data.get("syncedLyrics"), data.get("plainLyrics")
-    except:
-        pass
+        if r.status_code != 404:  # 404 just means lrclib has no lyrics for it
+            warn(f"⚠ lrclib respondió HTTP {r.status_code}")
+    except Exception as e:
+        warn(f"⚠ Error con lrclib: {e}")
     return None, None
+
+
+def _netease_json(r):
+    """The JSON body, or None after a warning if NetEase answered with an error
+    (e.g. code -460 when it throttles), which would otherwise look like "no lyrics"."""
+    if r.status_code != 200:
+        warn(f"⚠ NetEase respondió HTTP {r.status_code}")
+        return None
+    data = r.json()
+    if data.get("code", 200) != 200:
+        warn(f"⚠ NetEase respondió código {data['code']}")
+        return None
+    return data
 
 def fetch_netease(artist, title):
     try:
@@ -74,9 +98,10 @@ def fetch_netease(artist, title):
             "type": 1,
             "limit": 5,
         }, headers=NETEASE_HEADERS, timeout=10)
-        if r.status_code != 200:
+        data = _netease_json(r)
+        if data is None:
             return None, None
-        songs = (r.json().get("result") or {}).get("songs") or []
+        songs = (data.get("result") or {}).get("songs") or []
         if not songs:
             return None, None
         song_id = songs[0]["id"]
@@ -87,15 +112,17 @@ def fetch_netease(artist, title):
             "kv": -1,
             "tv": -1,
         }, headers=NETEASE_HEADERS, timeout=10)
-        if r.status_code != 200:
+        data = _netease_json(r)
+        if data is None:
             return None, None
-        lyric = ((r.json().get("lrc") or {}).get("lyric") or "").strip()
+        lyric = ((data.get("lrc") or {}).get("lyric") or "").strip()
         if not lyric or is_placeholder_lyric(lyric):
             return None, None
         if is_synced(lyric):
             return lyric, None
         return None, lyric
-    except:
+    except Exception as e:
+        warn(f"⚠ Error con NetEase: {e}")
         return None, None
 
 def resolve_synced(artist, title, say=print):
@@ -120,29 +147,42 @@ def fetch_song(filepath):
         return [f"✗ Sin tags: {file}"]
     clean = clean_title(title)
     lines = [f"→ Buscando: {artist} - {clean}"]
-    synced, source = resolve_synced(artist, clean, say=lines.append)
-    if synced:
+    _track.say = lines.append
+    try:
+        synced, source = resolve_synced(artist, clean, say=lines.append)
+    finally:
+        del _track.say
+    if not synced:
+        lines.append("✗ No encontrado")
+        return lines
+    try:
         with open(os.path.splitext(filepath)[0] + ".lrc", "w", encoding="utf-8") as f:
             f.write(synced)
-        lines.append(f"✓ Descargado ({source})")
+    except OSError as e:  # one unwritable folder must not stop the rest of the library
+        lines.append(f"✗ No se pudo guardar ({source}): {e}")
     else:
-        lines.append("✗ No encontrado")
+        lines.append(f"✓ Descargado ({source})")
     return lines
 
 def main():
     library = walk_library(MUSIC_DIR)  # one parallel listing; skips replace_recordings.py's trash
-    songs = []
+    # the share ignores letter case (and the listing's Unicode form), so compare that way
+    existing = {p.casefold() for p in library.files}
+    songs, queued = [], set()
     for filepath in library.paths:
         file = os.path.basename(filepath)
         if not file.endswith((".flac", ".mp3")):
             continue
-        lrc = unicodedata.normalize("NFC", os.path.splitext(filepath)[0] + ".lrc")
-        if lrc in library.files:
+        lrc = unicodedata.normalize("NFC", os.path.splitext(filepath)[0] + ".lrc").casefold()
+        if lrc in existing:
             print(f"✓ Ya existe: {file}")
-            continue
-        songs.append(filepath)
+        elif lrc in queued:  # Song.flac and Song.mp3 share Song.lrc: look it up once
+            print(f"↷ Mismo .lrc que otra pista: {file}")
+        else:
+            queued.add(lrc)
+            songs.append(filepath)
     with ThreadPoolExecutor(LOOKUP_WORKERS) as pool:
-        for lines in pool.map(fetch_song, songs):  # in order, as each song finishes
+        for lines in pool.map(fetch_song, songs):  # in library order: a slow track holds back the rest
             print("\n".join(lines))
 
 if __name__ == "__main__":

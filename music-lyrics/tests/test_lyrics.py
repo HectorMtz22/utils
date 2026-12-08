@@ -305,3 +305,80 @@ def test_resolve_synced_sends_notes_to_say(monkeypatch):
     notes = []
     assert lyrics_on_nas.resolve_synced("A", "T", say=notes.append) == (None, None)
     assert notes == ["⚠ Solo letra plana en lrclib"]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: shared .lrc, letter case, unwritable .lrc, API errors visible
+# ---------------------------------------------------------------------------
+
+def _library_of(tmp_path, monkeypatch, *names):
+    for name in names:
+        (tmp_path / name).write_bytes(b"")
+    monkeypatch.setattr(lyrics_on_nas, "MUSIC_DIR", str(tmp_path))
+
+
+def test_main_looks_up_only_one_track_per_lrc(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "Song.flac", "Song.mp3")
+    seen = []
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: seen.append(p) or (None, None))
+    lyrics_on_nas.main()
+    assert seen == [str(tmp_path / "Song.flac")]
+    assert "↷ Mismo .lrc que otra pista: Song.mp3" in capsys.readouterr().out
+
+
+def test_main_existing_lrc_matches_ignoring_letter_case(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "Track.flac", "track.LRC")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags",
+                        lambda p: (_ for _ in ()).throw(AssertionError("looked up")))
+    lyrics_on_nas.main()
+    assert "✓ Ya existe: Track.flac" in capsys.readouterr().out
+
+
+def test_main_carries_on_when_an_lrc_cannot_be_saved(tmp_path, monkeypatch, capsys):
+    (tmp_path / "locked").mkdir()
+    _library_of(tmp_path, monkeypatch, "locked/a.flac", "b.flac")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: ("Art", os.path.basename(p)[0]))
+    monkeypatch.setattr(lyrics_on_nas, "resolve_synced",
+                        lambda a, t, say=print: (f"[00:01]{t}", "lrclib"))
+    (tmp_path / "locked").chmod(0o555)
+    try:
+        lyrics_on_nas.main()
+    finally:
+        (tmp_path / "locked").chmod(0o755)
+    out = capsys.readouterr().out
+    assert "✗ No se pudo guardar" in out
+    assert (tmp_path / "b.lrc").read_text() == "[00:01]b"
+
+
+def test_fetch_lrclib_warns_on_errors_but_not_on_not_found(monkeypatch, capsys):
+    monkeypatch.setattr(lyrics_on_nas.requests, "get", _make_lrclib_get({}, status=429))
+    assert lyrics_on_nas.fetch_lrclib("A", "T") == (None, None)
+    monkeypatch.setattr(lyrics_on_nas.requests, "get", _make_lrclib_get({}, status=404))
+    lyrics_on_nas.fetch_lrclib("A", "T")
+    def boom(*a, **k):
+        raise RuntimeError("network down")
+    monkeypatch.setattr(lyrics_on_nas.requests, "get", boom)
+    lyrics_on_nas.fetch_lrclib("A", "T")
+    assert capsys.readouterr().out.splitlines() == [
+        "⚠ lrclib respondió HTTP 429", "⚠ Error con lrclib: network down"]
+
+
+def test_fetch_netease_warns_on_http_and_api_errors(monkeypatch, capsys):
+    monkeypatch.setattr(lyrics_on_nas.requests, "get",
+                        _make_netease_get({}, {}, search_status=503))
+    assert lyrics_on_nas.fetch_netease("A", "T") == (None, None)
+    monkeypatch.setattr(lyrics_on_nas.requests, "get",
+                        _make_netease_get({"code": -460, "msg": "Cheating"}, {}))
+    assert lyrics_on_nas.fetch_netease("A", "T") == (None, None)
+    assert capsys.readouterr().out.splitlines() == [
+        "⚠ NetEase respondió HTTP 503", "⚠ NetEase respondió código -460"]
+
+
+def test_api_warnings_stay_with_their_track(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "a.flac")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: ("Art", "a"))
+    monkeypatch.setattr(lyrics_on_nas.requests, "get", _make_lrclib_get({}, status=500))
+    monkeypatch.setattr(lyrics_on_nas, "fetch_netease", lambda a, t: (None, None))
+    lyrics_on_nas.main()
+    assert capsys.readouterr().out.splitlines() == [
+        "→ Buscando: Art - a", "⚠ lrclib respondió HTTP 500", "✗ No encontrado"]

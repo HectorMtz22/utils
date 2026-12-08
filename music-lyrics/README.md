@@ -17,7 +17,11 @@ uv run python lyrics_on_nas.py
 It lists the library once (16 folders at a time) and knows which tracks already
 have a `.lrc` from that listing, reads FLAC tags without loading embedded cover
 art, and looks up 4 tracks at a time. Each track's output lines stay together.
-`_replaced_recordings/` (see below) is skipped.
+`_replaced_recordings/` (see below) is skipped. Tracks that share a `.lrc`
+(`Song.flac` and `Song.mp3`) are looked up once; an existing `.lrc` counts
+whatever its letter case. If lrclib or NetEase answers with an error (for
+example NetEase throttling), you see a `⚠` warning instead of a silent
+"No encontrado".
 
 ## Replace recordings with Tidal copies
 
