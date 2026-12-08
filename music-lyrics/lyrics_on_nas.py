@@ -176,7 +176,8 @@ def fetch_lyrics(filepath, artist, title):
 def main():
     library = walk_library(MUSIC_DIR)  # one parallel listing; skips replace_recordings.py's trash
     # the share ignores letter case (and the listing's Unicode form), so compare that way
-    existing = {p.casefold() for p in library.files}
+    # every listed name, links included: a linked .lrc is lyrics too, never overwritten
+    existing = {unicodedata.normalize("NFC", p).casefold() for p in library.paths}
     songs = {}  # .lrc -> its tracks: Song.flac and Song.mp3 share Song.lrc, looked up once
     for filepath in library.paths:
         file = os.path.basename(filepath)

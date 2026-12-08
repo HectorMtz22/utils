@@ -430,3 +430,12 @@ def test_api_warnings_stay_with_their_track(tmp_path, monkeypatch, capsys):
     lyrics_on_nas.main()
     assert capsys.readouterr().out.splitlines() == [
         "→ Buscando: Art - a", "⚠ lrclib respondió HTTP 500", "✗ No encontrado"]
+
+
+def test_main_never_overwrites_a_symlinked_lrc(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "Song.flac", "lyrics.txt")
+    (tmp_path / "Song.lrc").symlink_to(tmp_path / "lyrics.txt")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags",
+                        lambda p: (_ for _ in ()).throw(AssertionError("looked up")))
+    lyrics_on_nas.main()
+    assert "✓ Ya existe: Song.flac" in capsys.readouterr().out
