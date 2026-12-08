@@ -134,11 +134,20 @@ def walk_library(root):
         while pending:
             listings, pending = list(pool.map(_scandir, pending)), []
             for entry in (e for listing in listings for e in listing):
-                if entry.is_dir(follow_symlinks=False):
+                try:  # may stat on some network mounts; os.walk took a vanished entry as a file too
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    is_dir = False
+                if is_dir:
                     if entry.name != TRASH_DIR:
                         pending.append(entry.path)
                     continue
-                files.add(unicodedata.normalize("NFC", entry.path))
+                try:
+                    link = entry.is_symlink()
+                except OSError:
+                    link = True
+                if not link:  # a link may dangle: leave it to the disk check
+                    files.add(unicodedata.normalize("NFC", entry.path))
                 name = entry.name.lower()
                 if name.endswith(".flac"):
                     flacs.append(entry.path)

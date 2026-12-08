@@ -1042,6 +1042,40 @@ def test_walk_library_finds_everything_in_one_pass(tmp_path):
     assert not any(rr.TRASH_DIR in p for p in lib.files)
 
 
+class _VanishedEntry:
+    """A listed entry deleted before it could be stat'ed (some network mounts stat here)."""
+    def __init__(self, entry):
+        self._entry = entry
+
+    def __getattr__(self, name):
+        return getattr(self._entry, name)
+
+    def is_dir(self, follow_symlinks=True):
+        raise FileNotFoundError(self._entry.path)
+
+    def is_symlink(self):
+        raise FileNotFoundError(self._entry.path)
+
+
+def test_walk_library_carries_on_when_an_entry_vanishes_mid_scan(tmp_path, monkeypatch):
+    (tmp_path / "gone.flac").write_bytes(b"")
+    (tmp_path / "kept.flac").write_bytes(b"")
+    real = rr._scandir
+    monkeypatch.setattr(rr, "_scandir", lambda p: [
+        _VanishedEntry(e) if e.name == "gone.flac" else e for e in real(p)])
+    lib = rr.walk_library(str(tmp_path))
+    assert str(tmp_path / "kept.flac") in lib.flacs
+
+
+def test_dangling_symlink_is_a_dead_playlist_entry(tmp_path):
+    (tmp_path / "real.flac").write_bytes(b"")
+    (tmp_path / "alive.flac").symlink_to(tmp_path / "real.flac")
+    (tmp_path / "dangling.flac").symlink_to(tmp_path / "missing.flac")
+    known = rr.walk_library(str(tmp_path)).files
+    dead = rr.dead_entries("alive.flac\ndangling.flac\n", str(tmp_path), known)
+    assert dead == ["dangling.flac"]
+
+
 def test_dead_entries_checks_disk_only_for_entries_not_in_the_listing(tmp_path, monkeypatch):
     (tmp_path / "here.flac").write_bytes(b"")
     known = {str(tmp_path / "here.flac")}
