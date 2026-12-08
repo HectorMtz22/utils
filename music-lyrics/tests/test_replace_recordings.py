@@ -1,4 +1,6 @@
 import pytest
+import struct
+import time
 import shutil
 import signal
 import os
@@ -956,3 +958,155 @@ def test_ctrl_c_while_preparing_trash_stops_before_any_move(tmp_path, capsys, mo
     report = next((root / rr.TRASH_DIR).glob("report-*.md")).read_text()
     assert "## Kept — not reached (stopped)\n- Rec/a.flac" in report
     assert "⚠ Ctrl-C: stopping after the current file" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Speed over SMB: one parallel walk, lean FLAC reads, cheap existence checks
+# ---------------------------------------------------------------------------
+
+from mutagen.flac import FLAC, Picture
+
+
+def _with_cover(path, size=300_000):
+    audio = FLAC(path)
+    pic = Picture()
+    pic.type, pic.mime, pic.data = 3, "image/jpeg", b"\xff" * size
+    audio.add_picture(pic)
+    audio.save()
+    return path
+
+
+def test_read_track_skips_cover_art(tmp_path, monkeypatch):
+    path = _with_cover(make_flac(tmp_path / "a.flac", vendor=TIDAL_VENDOR, seconds=200,
+                                 upc="1", isrc="ESA1", artist="Ana", title="Hola", album="Uno"))
+    read = []
+    real_open = open
+
+    class Counting:
+        def __init__(self, f): self.f = f
+        def __enter__(self): return self
+        def __exit__(self, *a): self.f.close()
+        def __getattr__(self, name): return getattr(self.f, name)
+        def read(self, n=-1):
+            data = self.f.read(n); read.append(len(data)); return data
+        def readinto(self, b):
+            n = self.f.readinto(b); read.append(n or 0); return n
+
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: Counting(real_open(p, *a, **k)))
+    track = rr.read_track(path)
+    monkeypatch.undo()
+    assert (track.kind, track.isrc, track.artist, track.title, track.album) == (
+        "tidal", "ESA1", "Ana", "Hola", "Uno")
+    assert abs(track.duration - 200) < 1
+    assert sum(read) < 10_000  # the 300 KB picture is seeked past, not read
+
+
+def test_read_track_matches_mutagen_on_recordings_and_tidal(tmp_path):
+    rec_path = make_flac(tmp_path / "r.flac", seconds=61, musicbrainz_trackid="m",
+                         ISRC="X1", Artist="Ana", title="Uno=Dos")
+    tidal = _with_cover(make_flac(tmp_path / "t.flac", vendor=TIDAL_VENDOR, upc="1"))
+    for path in (rec_path, tidal):
+        audio = FLAC(path)
+        track = rr.read_track(path)
+        assert track.kind == rr.classify(audio.tags.vendor, {k.lower() for k in audio.keys()})
+        assert (track.isrc, track.artist, track.title) == tuple(
+            audio.get(k, [""])[0] for k in ("isrc", "artist", "title"))
+        assert track.duration == audio.info.length
+
+
+def test_read_track_falls_back_to_mutagen_for_id3_prefixed_flac(tmp_path):
+    path = make_flac(tmp_path / "a.flac", musicbrainz_trackid="m", title="T")
+    data = open(path, "rb").read()
+    open(path, "wb").write(b"ID3\x03\x00\x00\x00\x00\x00\x00" + data)  # empty ID3v2 header first
+    track = rr.read_track(path)
+    assert track.kind == "recording" and track.title == "T"
+
+
+def test_read_track_truncated_metadata_is_other(tmp_path):
+    path = tmp_path / "x.flac"
+    path.write_bytes(b"fLaC\x00\x00\x00\x22" + b"\x00" * 5)
+    assert rr.read_track(str(path)).kind == "other"
+
+
+def test_walk_library_finds_everything_in_one_pass(tmp_path):
+    (tmp_path / "A" / "B").mkdir(parents=True)
+    (tmp_path / "A" / "B" / "s.flac").write_bytes(b"")
+    (tmp_path / "A" / "cover.jpg").write_bytes(b"")
+    (tmp_path / "z.m3u8").write_text("")
+    (tmp_path / "A" / rr.TRASH_DIR).mkdir()  # skipped at any depth, like os.walk did
+    (tmp_path / "A" / rr.TRASH_DIR / "old.flac").write_bytes(b"")
+    lib = rr.walk_library(str(tmp_path))
+    assert lib.flacs == [str(tmp_path / "A" / "B" / "s.flac")]
+    assert lib.playlists == [str(tmp_path / "z.m3u8")]
+    assert str(tmp_path / "A" / "cover.jpg") in lib.files
+    assert not any(rr.TRASH_DIR in p for p in lib.files)
+
+
+class _VanishedEntry:
+    """A listed entry deleted before it could be stat'ed (some network mounts stat here)."""
+    def __init__(self, entry):
+        self._entry = entry
+
+    def __getattr__(self, name):
+        return getattr(self._entry, name)
+
+    def is_dir(self, follow_symlinks=True):
+        raise FileNotFoundError(self._entry.path)
+
+    def is_symlink(self):
+        raise FileNotFoundError(self._entry.path)
+
+
+def test_walk_library_carries_on_when_an_entry_vanishes_mid_scan(tmp_path, monkeypatch):
+    (tmp_path / "gone.flac").write_bytes(b"")
+    (tmp_path / "kept.flac").write_bytes(b"")
+    real = rr._scandir
+    monkeypatch.setattr(rr, "_scandir", lambda p: [
+        _VanishedEntry(e) if e.name == "gone.flac" else e for e in real(p)])
+    lib = rr.walk_library(str(tmp_path))
+    assert str(tmp_path / "kept.flac") in lib.flacs
+
+
+def test_dangling_symlink_is_a_dead_playlist_entry(tmp_path):
+    (tmp_path / "real.flac").write_bytes(b"")
+    (tmp_path / "alive.flac").symlink_to(tmp_path / "real.flac")
+    (tmp_path / "dangling.flac").symlink_to(tmp_path / "missing.flac")
+    known = rr.walk_library(str(tmp_path)).files
+    dead = rr.dead_entries("alive.flac\ndangling.flac\n", str(tmp_path), known)
+    assert dead == ["dangling.flac"]
+
+
+def test_dead_entries_checks_disk_only_for_entries_not_in_the_listing(tmp_path, monkeypatch):
+    (tmp_path / "here.flac").write_bytes(b"")
+    known = {str(tmp_path / "here.flac")}
+    checked = []
+    real = os.path.exists
+    monkeypatch.setattr(rr.os.path, "exists", lambda p: checked.append(p) or real(p))
+    dead = rr.dead_entries("here.flac\ngone.flac\n", str(tmp_path), known)
+    assert dead == ["gone.flac"]
+    assert checked == [os.path.join(str(tmp_path), "gone.flac")]
+
+
+def test_main_lists_the_library_only_once(tmp_path, monkeypatch):
+    root, rec, playlist = _library(tmp_path)
+    listed = []
+    real = rr._scandir
+    monkeypatch.setattr(rr, "_scandir", lambda p: listed.append(p) or real(p))
+    assert rr.main(["--music-dir", str(root)], ask=_answers()) == 0
+    assert listed.count(str(root)) == 1
+
+
+@pytest.mark.parametrize("comment", [
+    struct.pack("<I", 4) + b"Lavf" + struct.pack("<I", 0xFFFFFFFF),          # huge count, no entries
+    struct.pack("<I", 4) + b"Lavf" + struct.pack("<I", 1) + struct.pack("<I", 999) + b"a=b",
+    struct.pack("<I", 0xFFFF) + b"Lavf",                                     # vendor runs past the end
+])
+def test_read_track_corrupt_vorbis_comment_is_other_and_fast(tmp_path, comment):
+    streaminfo = bytes(10) + ((44100 << 44) | (1 << 41) | (15 << 36) | 44100).to_bytes(8, "big") + bytes(16)
+    data = (b"fLaC" + b"\x00" + len(streaminfo).to_bytes(3, "big") + streaminfo
+            + b"\x84" + len(comment).to_bytes(3, "big") + comment)
+    path = tmp_path / "bad.flac"
+    path.write_bytes(data)
+    start = time.perf_counter()
+    assert rr.read_track(str(path)).kind == "other"
+    assert time.perf_counter() - start < 1
