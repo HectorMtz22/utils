@@ -138,13 +138,22 @@ def resolve_synced(artist, title, say=print):
         say("⚠ Solo letra plana en NetEase")
     return None, None
 
-def fetch_song(filepath):
-    """Look up and save one song's lyrics; returns its output lines, so songs looked up at
-    the same time don't print over each other."""
-    file = os.path.basename(filepath)
-    artist, title = get_tags(filepath)
-    if not artist or not title:
-        return [f"✗ Sin tags: {file}"]
+def fetch_song(filepaths):
+    """Look up and save one .lrc's lyrics, from the first of the tracks sharing it (Song.flac,
+    Song.mp3) whose tags name artist and title. Returns its output lines, so songs looked up
+    at the same time don't print over each other."""
+    for filepath in filepaths:
+        artist, title = get_tags(filepath)
+        if artist and title:
+            break
+    else:
+        return [f"✗ Sin tags: {os.path.basename(p)}" for p in filepaths]
+    lines = fetch_lyrics(filepath, artist, title)
+    lines += [f"↷ Mismo .lrc que otra pista: {os.path.basename(p)}"
+              for p in filepaths if p != filepath]
+    return lines
+
+def fetch_lyrics(filepath, artist, title):
     clean = clean_title(title)
     lines = [f"→ Buscando: {artist} - {clean}"]
     _track.say = lines.append
@@ -168,7 +177,7 @@ def main():
     library = walk_library(MUSIC_DIR)  # one parallel listing; skips replace_recordings.py's trash
     # the share ignores letter case (and the listing's Unicode form), so compare that way
     existing = {p.casefold() for p in library.files}
-    songs, queued = [], set()
+    songs = {}  # .lrc -> its tracks: Song.flac and Song.mp3 share Song.lrc, looked up once
     for filepath in library.paths:
         file = os.path.basename(filepath)
         if not file.endswith((".flac", ".mp3")):
@@ -176,14 +185,15 @@ def main():
         lrc = unicodedata.normalize("NFC", os.path.splitext(filepath)[0] + ".lrc").casefold()
         if lrc in existing:
             print(f"✓ Ya existe: {file}")
-        elif lrc in queued:  # Song.flac and Song.mp3 share Song.lrc: look it up once
-            print(f"↷ Mismo .lrc que otra pista: {file}")
         else:
-            queued.add(lrc)
-            songs.append(filepath)
+            songs.setdefault(lrc, []).append(filepath)
     with ThreadPoolExecutor(LOOKUP_WORKERS) as pool:
-        for lines in pool.map(fetch_song, songs):  # in library order: a slow track holds back the rest
-            print("\n".join(lines))
+        try:
+            for lines in pool.map(fetch_song, songs.values()):  # in library order: a slow track holds back the rest
+                print("\n".join(lines))
+        except KeyboardInterrupt:  # map() queued every song: drop the rest, don't wait them out
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 if __name__ == "__main__":
     main()

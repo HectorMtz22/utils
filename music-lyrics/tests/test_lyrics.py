@@ -230,6 +230,9 @@ def test_main_skips_replace_recordings_trash(tmp_path, monkeypatch):
 
 import os
 import threading
+import time
+
+import pytest
 
 from mutagen.flac import FLAC, Picture
 
@@ -319,11 +322,56 @@ def _library_of(tmp_path, monkeypatch, *names):
 
 def test_main_looks_up_only_one_track_per_lrc(tmp_path, monkeypatch, capsys):
     _library_of(tmp_path, monkeypatch, "Song.flac", "Song.mp3")
-    seen = []
-    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: seen.append(p) or (None, None))
+    seen, looked_up = [], []
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: seen.append(p) or ("Art", "Song"))
+    monkeypatch.setattr(lyrics_on_nas, "resolve_synced",
+                        lambda a, t, say=print: looked_up.append(t) or ("[00:01]x", "lrclib"))
     lyrics_on_nas.main()
-    assert seen == [str(tmp_path / "Song.flac")]
-    assert "↷ Mismo .lrc que otra pista: Song.mp3" in capsys.readouterr().out
+    assert seen == [str(tmp_path / "Song.flac")] and looked_up == ["Song"]
+    assert capsys.readouterr().out.splitlines() == [
+        "→ Buscando: Art - Song", "✓ Descargado (lrclib)",
+        "↷ Mismo .lrc que otra pista: Song.mp3"]
+
+
+def test_main_uses_the_tagged_track_when_its_lrc_twin_has_no_tags(
+        tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "Song.flac", "Song.mp3")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags",
+                        lambda p: ("Art", "Song") if p.endswith(".mp3") else (None, None))
+    monkeypatch.setattr(lyrics_on_nas, "resolve_synced",
+                        lambda a, t, say=print: ("[00:01]x", "lrclib"))
+    lyrics_on_nas.main()
+    assert capsys.readouterr().out.splitlines() == [
+        "→ Buscando: Art - Song", "✓ Descargado (lrclib)",
+        "↷ Mismo .lrc que otra pista: Song.flac"]
+    assert (tmp_path / "Song.lrc").read_text() == "[00:01]x"
+
+
+def test_main_reports_every_untagged_track_of_a_shared_lrc(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "Song.flac", "Song.mp3")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: (None, None))
+    lyrics_on_nas.main()
+    assert capsys.readouterr().out.splitlines() == [
+        "✗ Sin tags: Song.flac", "✗ Sin tags: Song.mp3"]
+
+
+def test_ctrl_c_cancels_queued_lookups_instead_of_running_them(tmp_path, monkeypatch):
+    _library_of(tmp_path, monkeypatch, *(f"{i:02}.flac" for i in range(40)))
+    ran = []
+
+    def fetch(paths):
+        time.sleep(0.05)
+        ran.append(paths)
+        return ["done"]
+
+    def ctrl_c(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(lyrics_on_nas, "fetch_song", fetch)
+    monkeypatch.setattr("builtins.print", ctrl_c)  # Ctrl-C while printing the first track
+    with pytest.raises(KeyboardInterrupt):
+        lyrics_on_nas.main()
+    assert len(ran) <= 2 * lyrics_on_nas.LOOKUP_WORKERS  # only the lookups already running
 
 
 def test_main_existing_lrc_matches_ignoring_letter_case(tmp_path, monkeypatch, capsys):
