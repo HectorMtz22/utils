@@ -1,4 +1,5 @@
-# AI code review + /oc commands with opencode (OpenCode Go). Logic lives in HectorMtz22/ai-review.
+# AI code review (automatic, or "/review" for the full panel) + /oc commands with opencode (OpenCode Go).
+# Logic lives in HectorMtz22/ai-review.
 # Needs the repo secret OPENCODE_API_KEY. Optional repo variable OPENCODE_MODEL (e.g. opencode-go/kimi-k3.1-pro).
 name: opencode
 
@@ -12,11 +13,16 @@ on:
 
 jobs:
   review:
-    if: github.event_name == 'pull_request'
+    # Automatic on PR pushes; manual with a "/review" comment on a PR.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/review'))
     # Job-level, so skipped jobs (ordinary comments) never join a group or cancel a pending command.
+    # A new push cancels the running automatic review; a manual review is never cancelled.
     concurrency:
-      group: opencode-review-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: opencode-review-${{ github.event_name == 'pull_request' && 'auto' || 'manual' }}-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions:
       contents: read
       pull-requests: write
