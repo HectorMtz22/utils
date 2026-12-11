@@ -10,17 +10,33 @@ uv run pdfcrop Document.pdf 1-5,8      # direct mode (no TUI)
 
 Output: `Document_cropped.pdf` next to the source. If it exists, suffixed `(1)`, `(2)`, …
 
-## Install
+## Install as a global tool
 
-To run `pdfcrop` from any folder, install it as a global tool from a checkout:
+To get a `pdfcrop` command on your `PATH` (no `uv run`, works from any
+directory), install it with [`uv tool`](https://docs.astral.sh/uv/concepts/tools/)
+from a checkout of this repo:
 
 ```bash
 brew install uv zbar tesseract        # zbar: QR redaction, tesseract: OCR
 cd pdf_crop
-uv tool install --force --reinstall .
-uv tool update-shell                  # adds pdfcrop to PATH; restart the shell
+uv tool install .
 pdfcrop --version
+pdfcrop Document.pdf 1-5,8
 ```
+
+If `pdfcrop` isn't found afterwards, run `uv tool update-shell` and restart your
+shell so uv's tool bin directory is on `PATH`.
+
+To upgrade after pulling new commits or a new release tag, rebuild from source:
+
+```bash
+cd pdf_crop
+uv tool install --force --reinstall .
+```
+
+Plain `--force` reuses the already-installed build, so `pdfcrop --version` would
+keep reporting the old version; `--reinstall` rebuilds it and picks up the
+tag-derived version. To remove it: `uv tool uninstall pdf-crop`.
 
 `uv tool install` doesn't read `uv.lock`: it installs the newest versions
 `pyproject.toml` allows. `uv sync` / `uv run` use the hash-pinned lockfile
@@ -197,6 +213,10 @@ data before cropping. By default **every** detected code is redacted.
 
 This runs as a second pass over the already-cropped output, so the text-layer
 crop/redaction pipeline is untouched.
+
+If the QR or OCR pass fails or is interrupted, the output file is deleted rather
+than left on disk with the data still in it. The command reports the error and
+exits non-zero.
 
 ### Native dependency: zbar
 
