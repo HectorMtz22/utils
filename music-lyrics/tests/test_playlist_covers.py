@@ -133,6 +133,21 @@ def test_image_appearing_after_listing_is_not_overwritten(tmp_path):
     assert (folder / "Mix.jpg").read_bytes() == b"late"
 
 
+def test_late_image_is_reported_under_its_playlist(tmp_path, monkeypatch, capsys):
+    folder = make_album(tmp_path, "A")
+    real = pc.walk_library
+
+    def walk_then_image_appears(root):
+        library = real(root)
+        (folder / "Mix.jpg").write_bytes(b"late")
+        return library
+
+    monkeypatch.setattr(pc, "walk_library", walk_then_image_appears)
+    assert run(tmp_path, "--apply") == 0
+    out = capsys.readouterr().out.replace(os.sep, "/")
+    assert "1 already has an image (kept)\n  A/Mix.m3u\n" in out
+
+
 def test_missing_music_dir(tmp_path, capsys):
     missing = tmp_path / "nope"
     assert run(missing) == 1
@@ -153,7 +168,7 @@ def test_plan_sorts_each_playlist_into_one_group(tmp_path):
     (b / "Mix.jpg").write_bytes(b"mine")
     make_album(tmp_path, "C", cover=None)
     plan = pc.plan_covers(pc.walk_library(str(tmp_path)))
-    assert plan.to_copy == [(str(tmp_path / "A" / "cover.jpg"), str(tmp_path / "A" / "Mix.jpg"))]
+    assert plan.to_copy == [tuple(str(tmp_path / "A" / n) for n in ("cover.jpg", "Mix.jpg", "Mix.m3u"))]
     assert plan.has_image == [str(tmp_path / "B" / "Mix.m3u")]
     assert plan.no_cover == [str(tmp_path / "C" / "Mix.m3u")]
 
@@ -173,12 +188,12 @@ def test_plan_matches_existing_image_ignoring_accent_encoding():
 
 def test_plan_m3u_and_m3u8_share_one_entry():
     lib = listing("/m/cover.jpg", "/m/Mix.m3u", "/m/Mix.m3u8", playlists=["/m/Mix.m3u", "/m/Mix.m3u8"])
-    assert pc.plan_covers(lib).to_copy == [("/m/cover.jpg", "/m/Mix.jpg")]
+    assert pc.plan_covers(lib).to_copy == [("/m/cover.jpg", "/m/Mix.jpg", "/m/Mix.m3u")]
 
 
 def test_plan_prefers_exact_cover_name_listed_after_another_case():
     lib = listing("/m/COVER.JPG", "/m/Mix.m3u", "/m/cover.jpg", playlists=["/m/Mix.m3u"])
-    assert pc.plan_covers(lib).to_copy == [("/m/cover.jpg", "/m/Mix.jpg")]
+    assert pc.plan_covers(lib).to_copy == [("/m/cover.jpg", "/m/Mix.jpg", "/m/Mix.m3u")]
 
 
 # ---------------------------------------------------------------------------

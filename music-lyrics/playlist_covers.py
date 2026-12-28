@@ -9,7 +9,7 @@ from replace_recordings import MUSIC_DIR, walk_library
 
 @dataclass
 class Plan:
-    to_copy: list = field(default_factory=list)  # (cover, target) pairs
+    to_copy: list = field(default_factory=list)  # (cover, target, playlist)
     has_image: list = field(default_factory=list)  # playlists whose image already exists
     no_cover: list = field(default_factory=list)  # playlists with no cover.jpg beside them
 
@@ -36,33 +36,33 @@ def plan_covers(library):
         if _key(target) in names:
             plan.has_image.append(playlist)
         elif folder in covers:
-            plan.to_copy.append((covers[folder], target))
+            plan.to_copy.append((covers[folder], target, playlist))
         else:
             plan.no_cover.append(playlist)
     return plan
 
 
-def copy_covers(pairs, on_copied=lambda target: None):
-    """Copy each cover without overwriting. Returns (copied, existed, failed [(pair, message)])."""
+def copy_covers(items, on_copied=lambda target: None):
+    """Copy each cover without overwriting. Returns (copied, existed, failed [(item, message)])."""
     copied, existed, failed = [], [], []
-    for pair in pairs:
-        source, target = pair
+    for item in items:
+        source, target, _ = item
         created = False
         try:
             with open(source, "rb") as src, open(target, "xb") as dst:
                 created = True
                 shutil.copyfileobj(src, dst)
         except FileExistsError:  # appeared after the listing: keep it
-            existed.append(pair)
+            existed.append(item)
         except BaseException as e:  # incl. Ctrl-C: leave no partial image
-            left = created and _remove_partial(target)
+            warning = _remove_partial(target) if created else ""
             if not isinstance(e, Exception):
-                if left:
-                    print(left)
+                if warning:
+                    print(warning)
                 raise
-            failed.append((pair, f"{e}; {left}" if left else str(e)))
+            failed.append((item, f"{e}; {warning}" if warning else str(e)))
         else:
-            copied.append(pair)
+            copied.append(item)
             on_copied(target)  # outside the try: an interrupt here must not delete a finished copy
     return copied, existed, failed
 
@@ -101,11 +101,11 @@ def main(argv=None):
         copied, existed, failed = copy_covers(
             plan.to_copy, lambda t: print(f"  {os.path.relpath(t, root)}", flush=True))
         print(f"\n{len(copied)} copied")
-        plan.has_image += [t for _, t in existed]  # report late arrivals as already having one
+        plan.has_image += [playlist for _, _, playlist in existed]  # report late arrivals as already having one
         if failed:
-            _section(f"{len(failed)} failed", [f"{os.path.relpath(t, root)}: {msg}" for (_, t), msg in failed])
+            _section(f"{len(failed)} failed", [f"{os.path.relpath(t, root)}: {msg}" for (_, t, _), msg in failed])
     else:
-        _section(f"{len(plan.to_copy)} to copy", [os.path.relpath(t, root) for _, t in plan.to_copy])
+        _section(f"{len(plan.to_copy)} to copy", [os.path.relpath(t, root) for _, t, _ in plan.to_copy])
     _section(f"{len(plan.has_image)} already has an image (kept)", [os.path.relpath(p, root) for p in plan.has_image])
     _section(f"{len(plan.no_cover)} no cover.jpg in folder", [os.path.relpath(p, root) for p in plan.no_cover])
     if not args.apply:

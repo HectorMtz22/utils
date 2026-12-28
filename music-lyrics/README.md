@@ -131,13 +131,17 @@ uv run python playlist_covers.py --apply    # copy the images
 ```
 
 It only adds files: an existing `<playlist>.jpg` is never overwritten, and
-`cover.jpg` and the playlists are never modified. `X.m3u` and `X.m3u8` in one
-folder share one image and are reported once, under the first. Skipped, and listed in the
-report: playlists that already have an image, and playlists with no `cover.jpg`
-in their folder. A failed copy is reported, its partial file is removed, it doesn't stop
-the others, and the exit code is 1. If that partial file can't be removed, the
-report gives its path: delete it by hand, or the next run takes it for a real cover.
-`--apply` prints each copy as it happens, so an interrupted run shows what was added. `--music-dir` / `MUSIC_DIR` work as above.
+`cover.jpg` and the playlists are never modified. The report also lists what was
+skipped: playlists that already have an image, and playlists with no `cover.jpg`
+in their folder. `X.m3u` and `X.m3u8` in one folder share one image and are
+reported once, under the first.
+
+`--apply` prints each copy as it happens, so an interrupted run shows what was
+added. A failed copy is reported and its partial file removed; the others
+continue, and the exit code is 1. If a partial file can't be removed, the report
+gives its path: delete it by hand, or the next run takes it for a real cover.
+
+`--music-dir` / `MUSIC_DIR` work as above.
 
 ## Develop
 
