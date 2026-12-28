@@ -15,6 +15,7 @@ class Plan:
 
 
 def _key(path):
+    """For comparing only: one name can be listed with another accent encoding or letter case."""
     return unicodedata.normalize("NFC", path).casefold()
 
 
@@ -43,7 +44,10 @@ def plan_covers(library):
 
 
 def copy_covers(items, on_copied=lambda target: None):
-    """Copy each cover without overwriting. Returns (copied, existed, failed [(item, message)])."""
+    """Copy each cover without overwriting.
+
+    Returns (copied items, items whose image already existed, failed (item, message) pairs).
+    """
     copied, existed, failed = [], [], []
     for item in items:
         source, target, _ = item
@@ -109,7 +113,10 @@ def main(argv=None):
     _section(f"{len(plan.has_image)} already has an image (kept)", [os.path.relpath(p, root) for p in plan.has_image])
     _section(f"{len(plan.no_cover)} no cover.jpg in folder", [os.path.relpath(p, root) for p in plan.no_cover])
     if not args.apply:
-        print(f"\nNothing changed. Run again with --apply to copy {len(plan.to_copy)} image(s).")
+        if plan.to_copy:
+            print(f"\nNothing changed. Run again with --apply to copy {len(plan.to_copy)} image(s).")
+        else:
+            print("\nNothing to copy.")
     return 1 if failed else 0
 
 

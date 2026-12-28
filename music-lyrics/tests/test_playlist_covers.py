@@ -33,6 +33,14 @@ def test_preview_writes_nothing(tmp_path, capsys):
     assert "Nothing changed. Run again with --apply" in out
 
 
+def test_preview_with_nothing_to_copy_does_not_suggest_apply(tmp_path, capsys):
+    make_album(tmp_path, "A", cover=None)
+    assert run(tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "Nothing to copy." in out
+    assert "--apply" not in out
+
+
 def test_apply_copies_identical_bytes(tmp_path):
     folder = make_album(tmp_path, "A")
     assert run(tmp_path, "--apply") == 0
