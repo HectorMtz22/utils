@@ -4,6 +4,7 @@ import unicodedata
 import pytest
 
 import playlist_covers as pc
+from replace_recordings import Library
 
 COVER = b"\xff\xd8 fake jpeg bytes \xff\xd9"
 
@@ -44,7 +45,9 @@ def test_existing_image_is_kept(tmp_path, capsys):
     (folder / "Mix.jpg").write_bytes(b"mine")
     assert run(tmp_path, "--apply") == 0
     assert (folder / "Mix.jpg").read_bytes() == b"mine"
-    assert "already has an image" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 already has an image (kept)" in out
+    assert "A/Mix.m3u" in out.replace(os.sep, "/")
 
 
 def test_existing_image_matched_ignoring_case_and_accents(tmp_path):
@@ -59,25 +62,15 @@ def test_playlist_without_cover_is_reported(tmp_path, capsys):
     folder = make_album(tmp_path, "A", cover=None)
     assert run(tmp_path, "--apply") == 0
     assert not (folder / "Mix.jpg").exists()
-    assert "no cover.jpg" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 no cover.jpg in folder" in out
+    assert "A/Mix.m3u" in out.replace(os.sep, "/")
 
 
 def test_cover_name_any_case(tmp_path):
     folder = make_album(tmp_path, "A", cover="Cover.JPG")
     run(tmp_path, "--apply")
     assert (folder / "Mix.jpg").read_bytes() == COVER
-
-
-def test_exact_cover_preferred_over_other_case(tmp_path):
-    folder = make_album(tmp_path, "A", cover="cover.jpg")
-    other = folder / "COVER.JPG"
-    other.write_bytes(b"other")
-    if len(os.listdir(folder)) == 2 + 1:  # case-sensitive filesystem: both exist
-        run(tmp_path, "--apply")
-        assert (folder / "Mix.jpg").read_bytes() == COVER
-    else:  # case-insensitive: the write replaced the same file
-        run(tmp_path, "--apply")
-        assert (folder / "Mix.jpg").read_bytes() == b"other"
 
 
 def test_m3u8_playlist(tmp_path):
@@ -144,3 +137,146 @@ def test_missing_music_dir(tmp_path, capsys):
     missing = tmp_path / "nope"
     assert run(missing) == 1
     assert f"✗ Music folder not found: {missing}" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# plan_covers (hand-built listings, so they don't depend on the filesystem)
+# ---------------------------------------------------------------------------
+
+def listing(*paths, playlists=()):
+    return Library([], list(playlists), set(), sorted(paths))
+
+
+def test_plan_sorts_each_playlist_into_one_group(tmp_path):
+    make_album(tmp_path, "A")
+    b = make_album(tmp_path, "B")
+    (b / "Mix.jpg").write_bytes(b"mine")
+    make_album(tmp_path, "C", cover=None)
+    plan = pc.plan_covers(pc.walk_library(str(tmp_path)))
+    assert plan.to_copy == [(str(tmp_path / "A" / "cover.jpg"), str(tmp_path / "A" / "Mix.jpg"))]
+    assert plan.has_image == [str(tmp_path / "B" / "Mix.m3u")]
+    assert plan.no_cover == [str(tmp_path / "C" / "Mix.m3u")]
+
+
+def test_plan_matches_existing_image_ignoring_case():
+    lib = listing("/m/MIX.JPG", "/m/cover.jpg", "/m/Mix.m3u", playlists=["/m/Mix.m3u"])
+    plan = pc.plan_covers(lib)
+    assert (plan.to_copy, plan.has_image) == ([], ["/m/Mix.m3u"])
+
+
+def test_plan_matches_existing_image_ignoring_accent_encoding():
+    nfc, nfd = "Caf\u00e9", "Cafe\u0301"
+    lib = listing(f"/m/{nfd}.jpg", "/m/cover.jpg", f"/m/{nfc}.m3u", playlists=[f"/m/{nfc}.m3u"])
+    plan = pc.plan_covers(lib)
+    assert (plan.to_copy, plan.has_image) == ([], [f"/m/{nfc}.m3u"])
+
+
+def test_plan_m3u_and_m3u8_share_one_entry():
+    lib = listing("/m/cover.jpg", "/m/Mix.m3u", "/m/Mix.m3u8", playlists=["/m/Mix.m3u", "/m/Mix.m3u8"])
+    assert pc.plan_covers(lib).to_copy == [("/m/cover.jpg", "/m/Mix.jpg")]
+
+
+def test_plan_prefers_exact_cover_name_listed_after_another_case():
+    lib = listing("/m/COVER.JPG", "/m/Mix.m3u", "/m/cover.jpg", playlists=["/m/Mix.m3u"])
+    assert pc.plan_covers(lib).to_copy == [("/m/cover.jpg", "/m/Mix.jpg")]
+
+
+# ---------------------------------------------------------------------------
+# failures: leftovers and interrupts
+# ---------------------------------------------------------------------------
+
+def half_copy(src, dst, *a):
+    dst.write(b"partial")
+    raise OSError("disk full")
+
+
+def test_failed_copy_with_failed_cleanup_says_partial_image_left(tmp_path, monkeypatch, capsys):
+    folder = make_album(tmp_path, "A")
+    monkeypatch.setattr(pc.shutil, "copyfileobj", half_copy)
+
+    def no_remove(path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(pc.os, "remove", no_remove)
+    assert run(tmp_path, "--apply") == 1
+    out = capsys.readouterr().out
+    assert "disk full" in out
+    assert f"partial image left at {folder / 'Mix.jpg'}" in out
+    assert "delete it by hand" in out
+    assert (folder / "Mix.jpg").read_bytes() == b"partial"
+
+
+def test_failed_copy_whose_partial_is_already_gone_gives_no_warning(tmp_path, monkeypatch, capsys):
+    make_album(tmp_path, "A")
+    monkeypatch.setattr(pc.shutil, "copyfileobj", half_copy)
+
+    def gone(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(pc.os, "remove", gone)
+    assert run(tmp_path, "--apply") == 1
+    out = capsys.readouterr().out
+    assert "disk full" in out
+    assert "partial image" not in out
+
+
+def interrupt_copy(src, dst, *a):
+    dst.write(b"partial")
+    raise KeyboardInterrupt
+
+
+def test_interrupt_removes_partial_and_propagates(tmp_path, monkeypatch, capsys):
+    folder = make_album(tmp_path, "A")
+    monkeypatch.setattr(pc.shutil, "copyfileobj", interrupt_copy)
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path, "--apply")
+    assert not (folder / "Mix.jpg").exists()
+    assert "partial image" not in capsys.readouterr().out
+
+
+def test_interrupt_with_failed_cleanup_warns_before_propagating(tmp_path, monkeypatch, capsys):
+    folder = make_album(tmp_path, "A")
+    monkeypatch.setattr(pc.shutil, "copyfileobj", interrupt_copy)
+
+    def no_remove(path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(pc.os, "remove", no_remove)
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path, "--apply")
+    out = capsys.readouterr().out
+    assert f"partial image left at {folder / 'Mix.jpg'}" in out
+    assert "delete it by hand" in out
+
+
+# ---------------------------------------------------------------------------
+# progress: each copy is printed as it happens
+# ---------------------------------------------------------------------------
+
+def test_interrupted_run_still_shows_what_was_copied(tmp_path, monkeypatch, capsys):
+    a = make_album(tmp_path, "A")
+    make_album(tmp_path, "B")
+    real = pc.shutil.copyfileobj
+
+    def interrupt_on_b(src, dst, *x):
+        if os.path.basename(os.path.dirname(dst.name)) == "B":
+            raise KeyboardInterrupt
+        return real(src, dst, *x)
+
+    monkeypatch.setattr(pc.shutil, "copyfileobj", interrupt_on_b)
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path, "--apply")
+    out = capsys.readouterr().out.replace(os.sep, "/")
+    assert "A/Mix.jpg" in out
+    assert "B/Mix.jpg" not in out
+    assert (a / "Mix.jpg").read_bytes() == COVER
+
+
+def test_apply_lists_each_copy_once_and_counts(tmp_path, capsys):
+    make_album(tmp_path, "A")
+    make_album(tmp_path, "B")
+    assert run(tmp_path, "--apply") == 0
+    out = capsys.readouterr().out.replace(os.sep, "/")
+    assert out.count("A/Mix.jpg") == 1
+    assert out.count("B/Mix.jpg") == 1
+    assert "2 copied" in out

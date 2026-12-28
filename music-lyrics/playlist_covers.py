@@ -42,8 +42,8 @@ def plan_covers(library):
     return plan
 
 
-def copy_covers(pairs):
-    """Copy each cover without overwriting. Returns (copied, existed, failed [(pair, error)])."""
+def copy_covers(pairs, on_copied=lambda target: None):
+    """Copy each cover without overwriting. Returns (copied, existed, failed [(pair, message)])."""
     copied, existed, failed = [], [], []
     for pair in pairs:
         source, target = pair
@@ -52,19 +52,30 @@ def copy_covers(pairs):
             with open(source, "rb") as src, open(target, "xb") as dst:
                 created = True
                 shutil.copyfileobj(src, dst)
-            copied.append(pair)
         except FileExistsError:  # appeared after the listing: keep it
             existed.append(pair)
         except BaseException as e:  # incl. Ctrl-C: leave no partial image
-            if created:
-                try:
-                    os.remove(target)
-                except OSError:
-                    pass
+            left = created and _remove_partial(target)
             if not isinstance(e, Exception):
+                if left:
+                    print(left)
                 raise
-            failed.append((pair, e))
+            failed.append((pair, f"{e}; {left}" if left else str(e)))
+        else:
+            copied.append(pair)
+            on_copied(target)  # outside the try: an interrupt here must not delete a finished copy
     return copied, existed, failed
+
+
+def _remove_partial(target):
+    """Remove a half-written target. Returns a warning if it could not be removed."""
+    try:
+        os.remove(target)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return f"partial image left at {target}, delete it by hand"
+    return ""
 
 
 def _section(title, lines):
@@ -86,11 +97,13 @@ def main(argv=None):
     print(f"Library: {root}")
     failed = []
     if args.apply:
-        copied, existed, failed = copy_covers(plan.to_copy)
-        _section(f"{len(copied)} copied", [os.path.relpath(t, root) for _, t in copied])
+        print("\nCopying")
+        copied, existed, failed = copy_covers(
+            plan.to_copy, lambda t: print(f"  {os.path.relpath(t, root)}", flush=True))
+        print(f"\n{len(copied)} copied")
         plan.has_image += [t for _, t in existed]  # report late arrivals as already having one
         if failed:
-            _section(f"{len(failed)} failed", [f"{os.path.relpath(t, root)}: {e}" for (_, t), e in failed])
+            _section(f"{len(failed)} failed", [f"{os.path.relpath(t, root)}: {msg}" for (_, t), msg in failed])
     else:
         _section(f"{len(plan.to_copy)} to copy", [os.path.relpath(t, root) for _, t in plan.to_copy])
     _section(f"{len(plan.has_image)} already has an image (kept)", [os.path.relpath(p, root) for p in plan.has_image])
