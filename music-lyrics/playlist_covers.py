@@ -4,7 +4,7 @@ import shutil
 import unicodedata
 from dataclasses import dataclass, field
 
-from replace_recordings import MUSIC_DIR, walk_library
+from replace_recordings import MUSIC_DIR, printable, walk_library
 
 
 @dataclass
@@ -78,14 +78,14 @@ def _remove_partial(target):
     except FileNotFoundError:
         pass
     except OSError:
-        return f"partial image left at {target}, delete it by hand"
+        return f"partial image left at {printable(target)}, delete it by hand"
     return ""
 
 
 def _section(title, lines):
     print(f"\n{title}")
     for line in lines:
-        print(f"  {line}")
+        print(f"  {printable(line)}")
 
 
 def main(argv=None):
@@ -103,7 +103,7 @@ def main(argv=None):
     if args.apply:
         print("\nCopying")
         copied, existed, failed = copy_covers(
-            plan.to_copy, lambda t: print(f"  {os.path.relpath(t, root)}", flush=True))
+            plan.to_copy, lambda t: print(f"  {printable(os.path.relpath(t, root))}", flush=True))
         print(f"\n{len(copied)} copied")
         plan.has_image += [playlist for _, _, playlist in existed]  # report late arrivals as already having one
         if failed:

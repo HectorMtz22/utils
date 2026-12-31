@@ -16,6 +16,18 @@ TRASH_DIR = "_replaced_recordings"
 WORKERS = 16  # over SMB most time is waiting on round trips, so overlap them
 
 
+_UNSAFE = re.compile("[\u202a-\u202e\u2066-\u2069]")  # bidi embeddings, overrides, isolates
+
+
+def printable(text):
+    """text for the terminal: control, surrogate, line-separator and bidi characters become ?.
+    Not str.isprintable(): it also rejects ZWJ emoji and U+3000. Clean each name or line on
+    its own, before it is joined into longer text."""
+    return "".join(
+        "?" if unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") else c
+        for c in _UNSAFE.sub("?", str(text)))
+
+
 @dataclass
 class Track:
     path: str
@@ -351,7 +363,8 @@ def _mmss(seconds):
 
 
 def _rel(path, root):
-    return os.path.relpath(path, root) if root else path
+    """A path as shown to the user; never use it to open or compare files."""
+    return printable(os.path.relpath(path, root) if root else path)
 
 
 def _prompts(plan, root):
@@ -362,10 +375,10 @@ def _prompts(plan, root):
     for (how, folder), matches in folders.items():
         if how == "remove":
             lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with no exact Tidal match, to remove:"]
-            lines += [f"  {os.path.basename(m.recording.path)}" for m in matches]
+            lines += [f"  {printable(os.path.basename(m.recording.path))}" for m in matches]
         else:
             lines = [f"\nFolder {_rel(folder, root)} - {len(matches)} recording(s) with an exact Tidal copy:"]
-            lines += [f"  {os.path.basename(m.recording.path)} -> {_rel(m.tidal.path, root)}" for m in matches]
+            lines += [f"  {printable(os.path.basename(m.recording.path))} -> {_rel(m.tidal.path, root)}" for m in matches]
         yield "\n".join(lines), matches
     for m in plan.by_name:
         rec, tidal = m.recording, m.tidal
@@ -435,7 +448,7 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     lines += _section("Albums affected", albums)
     lines += _section("Playlists updated", [
         f"- {rel(p)}: {n} line(s)" for p, n in sorted(playlist_changes.items())])
-    lines += _section("Playlists not updated", [f"- {rel(p)}: {error}" for p, error in playlist_errors])
+    lines += _section("Playlists not updated", [f"- {rel(p)}: {printable(error)}" for p, error in playlist_errors])
     if plan.all_recordings:
         lines += _section("Playlists with removed songs", [
             f"- {rel(p)}: {n} line(s)" for p, n in sorted((removed_refs or {}).items())])
@@ -448,9 +461,9 @@ def render_report(approved, declined, plan, playlist_changes, dead, root, applie
     lines += _section("Kept — declined", [f"- {rel(m.recording.path)}" for m in declined])
     lines += _section("Kept — not reached (stopped)", [f"- {rel(m.recording.path)}" for m in not_reached])
     lines += _section("Kept — could not move", [
-        f"- {rel(m.recording.path)}: {error}" for m, error in failed])
+        f"- {rel(m.recording.path)}: {printable(error)}" for m, error in failed])
     lines += _section("Already broken playlist entries", [
-        f"- {name}: {entry}" for name, entries in sorted(dead.items()) for entry in entries])
+        f"- {printable(name)}: {printable(entry)}" for name, entries in sorted(dead.items()) for entry in entries])
     return "\n".join(lines)
 
 
@@ -516,7 +529,7 @@ def _fix_playlists(playlists, moved, root, stop=lambda: False):
             errors += [(q, "stopped by user") for q in playlists[i:]]
             break
         except (OSError, UnicodeError) as e:
-            print(f"  ✗ Could not update {os.path.relpath(p, root)}: {e}")
+            print(f"  ✗ Could not update {_rel(p, root)}: {printable(e)}")
             errors.append((p, str(e)))
     return changes, errors
 
@@ -531,12 +544,12 @@ def _move_all(approved, root, stop=lambda: False):
             if stop():
                 print(f"\n⚠ Stopped by user — finishing up with the {len(done)} files already moved")
                 return done, failed, approved[i:]
-            rel = os.path.relpath(m.recording.path, root)
+            rel = _rel(m.recording.path, root)
             try:
                 move_to_trash(m.recording.path, root)
             except OSError as e:
                 failed.append((m, str(e)))
-                print(f"  ✗ Could not move {rel}: {e}")
+                print(f"  ✗ Could not move {rel}: {printable(e)}")
             else:
                 done.append(m)
                 print(f"  ✓ {rel}")
@@ -600,7 +613,7 @@ def _delete_playlists(emptied, root, removed_refs):
         try:
             move_to_trash(p, root, with_lrc=False)
         except OSError as e:
-            print(f"  ✗ Could not delete playlist {os.path.relpath(p, root)}: {e}")
+            print(f"  ✗ Could not delete playlist {_rel(p, root)}: {printable(e)}")
             removed_refs[p] = count
             continue
         deleted.append(p)
@@ -608,7 +621,7 @@ def _delete_playlists(emptied, root, removed_refs):
             try:
                 move_to_trash(p + ".bak", root, with_lrc=False)
             except OSError as e:
-                print(f"  ✗ Could not move {os.path.relpath(p, root)}.bak: {e}")
+                print(f"  ✗ Could not move {_rel(p, root)}.bak: {printable(e)}")
     return deleted
 
 

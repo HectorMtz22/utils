@@ -167,7 +167,7 @@ def test_missing_music_dir(tmp_path, capsys):
 # ---------------------------------------------------------------------------
 
 def listing(*paths, playlists=()):
-    return Library([], list(playlists), set(), sorted(paths))
+    return Library(flacs=[], playlists=list(playlists), files=set(), paths=sorted(paths))
 
 
 def test_plan_sorts_each_playlist_into_one_group(tmp_path):
@@ -303,3 +303,66 @@ def test_apply_lists_each_copy_once_and_counts(tmp_path, capsys):
     assert out.count("A/Mix.jpg") == 1
     assert out.count("B/Mix.jpg") == 1
     assert "2 copied" in out
+
+
+# ---------------------------------------------------------------------------
+# names are untrusted: nothing a file name holds may reach the terminal as a control code
+# ---------------------------------------------------------------------------
+
+EVIL = "x\x1b[31m\nFORGED"  # an escape sequence and a newline in a name
+
+
+def assert_clean(out):
+    assert "\x1b" not in out
+    assert not [l for l in out.splitlines() if l.strip().startswith("FORGED")]
+
+
+def test_preview_cleans_names_in_every_section(tmp_path, capsys):
+    make_album(tmp_path, "A", playlists=(f"{EVIL}.m3u",))
+    make_album(tmp_path, "B", playlists=(f"{EVIL}b.m3u",), cover=None)
+    c = make_album(tmp_path, "C", playlists=(f"{EVIL}c.m3u",))
+    (c / f"{EVIL}c.jpg").write_bytes(b"mine")
+    assert run(tmp_path) == 0
+    out = capsys.readouterr().out
+    assert_clean(out)
+    assert out.count("x?[31m?FORGED") == 3  # still shown, defanged
+
+
+def test_apply_cleans_the_copy_line_and_copies_under_the_real_name(tmp_path, capsys):
+    folder = make_album(tmp_path, "A", playlists=(f"{EVIL}.m3u",))
+    assert run(tmp_path, "--apply") == 0
+    assert_clean(capsys.readouterr().out)
+    assert (folder / f"{EVIL}.jpg").read_bytes() == COVER
+
+
+def test_failure_line_cleans_the_name_and_the_error(tmp_path, monkeypatch, capsys):
+    make_album(tmp_path, "A", playlists=(f"{EVIL}.m3u",))
+
+    def fail(src, dst, *a):
+        raise OSError(f"bad {dst.name}")
+
+    monkeypatch.setattr(pc.shutil, "copyfileobj", fail)
+    assert run(tmp_path, "--apply") == 1
+    assert_clean(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+def test_partial_image_warning_is_cleaned(tmp_path, monkeypatch, capsys, error):
+    make_album(tmp_path, "A", playlists=(f"{EVIL}.m3u",))
+
+    def half(src, dst, *a):
+        dst.write(b"partial")
+        raise error
+
+    def no_remove(path):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(pc.shutil, "copyfileobj", half)
+    monkeypatch.setattr(pc.os, "remove", no_remove)
+    try:
+        run(tmp_path, "--apply")
+    except KeyboardInterrupt:
+        pass
+    out = capsys.readouterr().out
+    assert "partial image left at" in out
+    assert_clean(out)

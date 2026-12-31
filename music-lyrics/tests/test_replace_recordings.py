@@ -1110,3 +1110,142 @@ def test_read_track_corrupt_vorbis_comment_is_other_and_fast(tmp_path, comment):
     start = time.perf_counter()
     assert rr.read_track(str(path)).kind == "other"
     assert time.perf_counter() - start < 1
+
+
+# ---------------------------------------------------------------------------
+# printable: names and tags are untrusted before they reach the terminal
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [
+    "\x1b", "\x00", "\x07", "\r", "\n", "\t", "\x7f",  # Cc: C0, DEL
+    "\x9b", "\x85",  # Cc: C1 (U+009B is a CSI)
+    "\udcff",  # Cs: lone surrogate (undecodable byte in a name)
+    "\u2028", "\u2029",  # Zl, Zp
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",  # bidi embeddings and overrides
+    "\u2066", "\u2067", "\u2068", "\u2069",  # bidi isolates
+])
+def test_printable_replaces_dangerous_characters(bad):
+    assert rr.printable(f"a{bad}b") == "a?b"
+
+
+@pytest.mark.parametrize("fine", [
+    "Café", "Cafe\u0301",  # accents, NFC and NFD
+    "東京 ラブソング", "a\u3000b",  # CJK, ideographic space
+    "👨\u200d👩\u200d👧 🎵", "❤\ufe0f",  # ZWJ emoji, variation selector
+])
+def test_printable_keeps_text_people_use(fine):
+    assert rr.printable(fine) == fine
+
+
+def test_printable_takes_any_object():
+    assert rr.printable(FileNotFoundError("a\x1bb")) == "a?b"
+
+
+EVIL = "x\x1b[31m\nFORGED.flac"  # an escape sequence and a newline in a name
+
+
+def _no_escapes(out):
+    assert "\x1b" not in out and "\x9b" not in out
+    assert not [l for l in out.splitlines() if l.lstrip(" -").startswith("FORGED")]
+
+
+def _evil_library(tmp_path):
+    root, rec, playlist = _library(tmp_path)
+    make_flac(root / "Rec" / EVIL, artist="B", title="U", isrc="X2", musicbrainz_trackid="mb")
+    make_flac(root / "Tidal" / EVIL, vendor=TIDAL_VENDOR, artist="B", title="U", isrc="X2", upc="u")
+    (root / "Rec" / ("e\x1b[2Jv\nFORGED.m3u")).write_text(
+        "Rec/missing\x1b[2J\u2028FORGED.flac\n", encoding="utf-8")
+    return root
+
+
+def test_confirm_prompt_text_has_no_control_characters(tmp_path, capsys):
+    m = _match(tmp_path, "Rec", EVIL)
+    name_match = _match(tmp_path, "Rec2", EVIL, how="name")
+    plan = rr.Plan(exact=[m], by_name=[name_match])
+    rr.confirm(plan, ask=_answers("y", "y"), root=str(tmp_path))
+    out = capsys.readouterr().out
+    _no_escapes(out)
+    assert "x?[31m?FORGED.flac" in out
+
+
+def test_main_preview_and_report_have_no_control_characters(tmp_path, capsys):
+    root = _evil_library(tmp_path)
+    assert rr.main(["--music-dir", str(root)], ask=_answers()) == 0
+    out = capsys.readouterr().out
+    _no_escapes(out)
+    assert "x?[31m?FORGED.flac" in out  # the name is still shown, defanged
+    assert "Rec/missing?[2J?FORGED.flac" in out.replace(os.sep, "/")  # entry from playlist content
+
+
+def test_main_apply_output_and_saved_report_have_no_control_characters(tmp_path, capsys):
+    root = _evil_library(tmp_path)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    _no_escapes(capsys.readouterr().out)
+    trash = root / rr.TRASH_DIR
+    assert (trash / "Rec" / EVIL).exists()  # moved under its real name
+    assert not (root / "Rec" / EVIL).exists()
+    (report,) = trash.glob("report-*.md")
+    text = report.read_text(encoding="utf-8")
+    _no_escapes(text)
+    assert "x?[31m?FORGED.flac" in text
+
+
+def test_failure_messages_have_no_control_characters(tmp_path, capsys, monkeypatch):
+    root = _evil_library(tmp_path)
+    def boom(path, root, with_lrc=True):
+        raise OSError(f"no way: {path}")
+    monkeypatch.setattr(rr, "move_to_trash", boom)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    _no_escapes(capsys.readouterr().out)
+    (report,) = (root / rr.TRASH_DIR).glob("report-*.md")
+    _no_escapes(report.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("fails_on", [".m3u", ".bak"])
+def test_playlist_delete_failures_have_no_control_characters(tmp_path, capsys, monkeypatch, fails_on):
+    root, rec, solo, playlist, solo_list, mix_list = _mixed_library(tmp_path)
+    evil_list = root / "e\x1b[2J\nFORGED.m3u"  # only removed songs: gets deleted
+    evil_list.write_text("Rec/b.flac\n", encoding="utf-8")
+    (root / (evil_list.name + ".bak")).write_text("old\n", encoding="utf-8")
+    real = rr.move_to_trash
+
+    def move(path, root, with_lrc=True):
+        if "FORGED" in path and path.endswith(fails_on):
+            raise OSError(f"no way: {path}")
+        return real(path, root, with_lrc)
+
+    monkeypatch.setattr(rr, "move_to_trash", move)
+    assert rr.main(["--apply", "--all-recordings", "--music-dir", str(root)],
+                   ask=lambda p="": "y") == 0
+    out = capsys.readouterr().out
+    assert "Could not" in out and "e?[2J?FORGED.m3u" in out
+    _no_escapes(out)
+
+
+def test_confirm_remove_prompt_has_no_control_characters(tmp_path, capsys):
+    plan = rr.Plan(remove=[_match(tmp_path, "Rec", EVIL, how="remove")], all_recordings=True)
+    rr.confirm(plan, ask=_answers("y"), root=str(tmp_path))
+    out = capsys.readouterr().out
+    _no_escapes(out)
+    assert "x?[31m?FORGED.flac" in out
+
+
+def test_playlist_update_failure_has_no_control_characters(tmp_path, capsys, monkeypatch):
+    root = _evil_library(tmp_path)
+    (root / "e\x1b[2J\nFORGED.m3u").write_text("Rec/a.flac\n", encoding="utf-8")  # gets rewritten
+    real = rr._write
+
+    def write(path, text, encoding="utf-8"):
+        if path.endswith(".md"):
+            return real(path, text, encoding)
+        raise OSError(f"cannot write {path}")
+
+    monkeypatch.setattr(rr, "_write", write)
+    assert rr.main(["--apply", "--music-dir", str(root)], ask=lambda p="": "y") == 0
+    out = capsys.readouterr().out
+    assert "Could not update" in out
+    _no_escapes(out)
+    (report,) = (root / rr.TRASH_DIR).glob("report-*.md")
+    text = report.read_text(encoding="utf-8")
+    assert "- e?[2J?FORGED.m3u: cannot write" in text
+    _no_escapes(text)

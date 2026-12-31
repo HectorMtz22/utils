@@ -439,3 +439,82 @@ def test_main_never_overwrites_a_symlinked_lrc(tmp_path, monkeypatch, capsys):
                         lambda p: (_ for _ in ()).throw(AssertionError("looked up")))
     lyrics_on_nas.main()
     assert "✓ Ya existe: Song.flac" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# names and tags are untrusted: nothing in them may reach the terminal as a control code
+# ---------------------------------------------------------------------------
+
+EVIL = "x\x1b[31m\nFORGED"  # an escape sequence and a newline in a name or tag
+
+
+def assert_clean(out):
+    assert "\x1b" not in out
+    assert not [l for l in out.splitlines() if l.strip().startswith("FORGED")]
+
+
+def test_main_cleans_names_in_ya_existe_and_sin_tags(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, f"{EVIL}.flac", f"{EVIL}.lrc", f"b{EVIL}.flac",
+                f"b{EVIL}.mp3")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: (None, None))
+    lyrics_on_nas.main()
+    out = capsys.readouterr().out
+    assert_clean(out)
+    assert "✓ Ya existe: x?[31m?FORGED.flac" in out
+    assert out.count("✗ Sin tags: bx?[31m?FORGED.") == 2
+
+
+def test_main_cleans_tags_but_looks_up_and_saves_the_originals(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, f"{EVIL}.flac", f"{EVIL}.mp3")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags",
+                        lambda p: (f"Art{EVIL}", f"Song{EVIL}") if p.endswith(".flac") else (None, None))
+    looked_up = []
+    monkeypatch.setattr(lyrics_on_nas, "resolve_synced",
+                        lambda a, t, say=print: looked_up.append((a, t)) or ("[00:01]x", "lrclib"))
+    lyrics_on_nas.main()
+    assert_clean(capsys.readouterr().out)
+    assert looked_up == [(f"Art{EVIL}", f"Song{EVIL}")]  # clean_title only strips brackets
+    assert (tmp_path / f"{EVIL}.lrc").read_text() == "[00:01]x"
+
+
+def test_main_cleans_errors_that_quote_the_tags(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "a.flac")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: (f"Art{EVIL}", f"Song{EVIL}"))
+
+    def get(url, **kw):
+        raise RuntimeError("failed for " + " ".join(map(str, kw["params"].values())))
+
+    monkeypatch.setattr(lyrics_on_nas.requests, "get", get)
+    lyrics_on_nas.main()
+    out = capsys.readouterr().out
+    assert "Error con lrclib" in out
+    assert_clean(out)
+
+
+def test_warn_outside_a_track_is_cleaned_too(capsys):
+    lyrics_on_nas.warn(f"⚠ {EVIL}")
+    assert_clean(capsys.readouterr().out)
+
+
+def test_main_cleans_the_save_error(tmp_path, monkeypatch, capsys):
+    _library_of(tmp_path, monkeypatch, "a.flac")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: ("A", "S"))
+    monkeypatch.setattr(lyrics_on_nas, "resolve_synced",
+                        lambda a, t, say=print: ("[00:01]x", "lrclib"))
+
+    def no_open(*a, **k):
+        raise OSError(f"cannot write {EVIL}")
+
+    monkeypatch.setattr("builtins.open", no_open)
+    lyrics_on_nas.main()
+    out = capsys.readouterr().out
+    assert "No se pudo guardar" in out
+    assert_clean(out)
+
+
+def test_main_keeps_text_people_use(tmp_path, monkeypatch, capsys):
+    name = "Café 東京 👨\u200d👩\u200d👧"
+    _library_of(tmp_path, monkeypatch, f"{name}.flac")
+    monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: (None, None))
+    lyrics_on_nas.main()
+    assert f"✗ Sin tags: {name}.flac" in capsys.readouterr().out
