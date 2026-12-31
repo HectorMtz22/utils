@@ -119,6 +119,30 @@ If it is still slow for you:
 - **Leave the share alone while it runs.** Finder previews, Spotlight or
   Navidrome scanning the same share compete for the same connection.
 
+## Playlist covers
+
+Copy each playlist folder's `cover.jpg` to `<playlist name>.jpg` next to the
+playlist (`.m3u` and `.m3u8`). Navidrome v0.61.0+ uses that image as the
+playlist's cover, unless one was uploaded in its web UI.
+
+```bash
+uv run python playlist_covers.py            # preview: changes nothing
+uv run python playlist_covers.py --apply    # copy the images
+```
+
+It only adds files: an existing `<playlist>.jpg` is never overwritten, and
+`cover.jpg` and the playlists are never modified. The report also lists what was
+skipped: playlists that already have an image, and playlists with no `cover.jpg`
+in their folder. `X.m3u` and `X.m3u8` in one folder share one image and are
+reported once, under the first.
+
+`--apply` prints each copy as it happens, so an interrupted run shows what was
+added. A failed copy is reported and its partial file removed; the others
+continue, and the exit code is 1. If a partial file can't be removed, the report
+gives its path: delete it by hand, or the next run takes it for a real cover.
+
+`--music-dir` / `MUSIC_DIR` work as above.
+
 ## Develop
 
 ```bash
