@@ -1,5 +1,6 @@
 import json
 import subprocess
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -55,7 +56,8 @@ def prs(monkeypatch):
 
     def gh(cwd, *args):
         if args[:2] == ("pr", "list"):
-            return json.dumps(data.get(args[args.index("--head") + 1], []))
+            limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 30
+            return json.dumps(data.get(args[args.index("--head") + 1], [])[:limit])
         number = int(args[2])
         pr = next(p for branch in data.values() for p in branch if p["number"] == number)
         return json.dumps({"commits": [{"oid": oid} for oid in pr["commits"]]})
@@ -117,6 +119,13 @@ def test_open_pr_is_kept_even_if_an_older_one_merged(repo, worktree, prs):
     found = only(repo)
     assert (found.state, found.removable) == ("open", False)
     assert "#2" in found.reason
+
+
+def test_open_pr_behind_many_newer_ones_is_found(repo, worktree, prs):
+    head = git(worktree, "rev-parse", "HEAD")
+    newer = [pr("MERGED", head, number=n) for n in range(100, 60, -1)]
+    prs["feat/one"] = [*newer, pr("OPEN", head, number=2)]
+    assert only(repo).state == "open"
 
 
 @pytest.mark.parametrize("found_prs", [[], [pr("CLOSED", "a" * 40)]])
@@ -259,6 +268,51 @@ def test_work_done_while_the_question_waits_is_kept(repo, worktree, prs, monkeyp
     monkeypatch.setattr("builtins.input", answer)
     assert wc.run([str(repo), "--delete"]) == 1
     assert worktree.exists()
+
+
+def test_pr_opened_while_the_question_waits_is_kept(repo, worktree, prs, monkeypatch, capsys):
+    merged(worktree, prs)
+
+    def answer(_=""):
+        prs["feat/one"].append(pr("OPEN", git(worktree, "rev-parse", "HEAD"), number=2))
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert wc.run([str(repo), "--delete"]) == 1
+    assert worktree.exists()
+    assert "PR #2 is open" in capsys.readouterr().err
+
+
+def test_unreadable_github_answer_during_delete_keeps_the_worktree(
+    repo, worktree, prs, monkeypatch
+):
+    merged(worktree, prs)
+
+    def answer(_=""):
+        monkeypatch.setattr(wc, "gh", lambda *_: "not json")
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert wc.run([str(repo), "--delete"]) == 1
+    assert worktree.exists()
+
+
+def test_git_errors_cannot_control_the_terminal(repo, prs, monkeypatch, capsys):
+    def fail(_):
+        raise wc.CommandError("bad \x1b[31mname")
+
+    monkeypatch.setattr(wc, "linked_worktrees", fail)
+    scan(repo)
+    err = capsys.readouterr().err
+    assert "bad" in err
+    assert "\x1b" not in err
+
+
+def test_version_flag(capsys):
+    with pytest.raises(SystemExit) as done:
+        wc.run(["--version"])
+    assert done.value.code == 0
+    assert capsys.readouterr().out == f"worktree-clean {version('worktree-clean')}\n"
 
 
 def test_a_path_that_is_not_a_folder_is_an_error(tmp_path, prs):

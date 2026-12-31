@@ -9,6 +9,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from importlib.metadata import version
 from itertools import groupby
 from pathlib import Path
 
@@ -109,7 +110,7 @@ def pr_state(tree: Worktree) -> tuple[str, str]:
     prs = json.loads(
         gh(
             tree.repo, "pr", "list", "--head", tree.branch or "", "--state", "all",
-            "--json", "number,state,headRefOid",
+            "--limit", "1000", "--json", "number,state,headRefOid",
         )
     )  # fmt: skip
     for pr in prs:
@@ -196,7 +197,7 @@ def scan(root: Path, discard: Iterable[str] = ()) -> list[Worktree]:
         try:
             trees += linked_worktrees(repo)
         except CommandError as e:
-            print(f"warning: skipped {printable(repo)}: {e}", file=sys.stderr)
+            print(f"warning: skipped {printable(repo)}: {printable(e)}", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=8) as pool:
         return list(pool.map(lambda tree: classify(tree, discard), trees))
 
@@ -207,6 +208,9 @@ def remove(tree: Worktree, discard: Iterable[str]) -> None:
         raise CommandError("it has new commits")
     if git(tree.path, "symbolic-ref", "--short", "HEAD").strip() != tree.branch:
         raise CommandError("it switched branch")
+    state, reason = pr_state(tree)
+    if state != "merged":
+        raise CommandError(reason)
     if keep := reason_to_keep(tree, discard):
         raise CommandError(keep)
     # No --force: git does its own check for uncommitted files too.
@@ -241,6 +245,9 @@ def run(argv: list[str]) -> int:
         "--discard", action="append", default=[], metavar="NAME",
         help="ignored file or folder that is fine to lose, e.g. .superpowers (repeatable)",
     )  # fmt: skip
+    parser.add_argument(
+        "--version", action="version", version=f"worktree-clean {version('worktree-clean')}"
+    )
     args = parser.parse_args(argv)
     if not args.path.is_dir():
         parser.error(f"not a folder: {args.path}")
@@ -270,7 +277,7 @@ def run(argv: list[str]) -> int:
         try:
             remove(tree, args.discard)
             print(f"removed {printable(tree.path)}")
-        except CommandError as e:
+        except (CommandError, ValueError) as e:
             failed += 1
             print(f"kept {printable(tree.path)}: {printable(e)}", file=sys.stderr)
     return 1 if failed else 0

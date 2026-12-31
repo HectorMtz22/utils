@@ -81,7 +81,8 @@ uv run worktree-clean ~/dev                                 # run (lists only)
 ### Releasing / versioning
 
 Releases are **git tags** named `<project-dir>-vX.Y.Z` (e.g. `pdf_crop-v0.2.0`,
-`pxe-boot-v0.1.9`). The `uv`/hatchling projects (`pdf_crop`, `pxe-boot`) derive
+`pxe-boot-v0.1.9`). The `uv`/hatchling projects (`pdf_crop`, `pxe-boot`,
+`worktree-clean`) derive
 their version automatically from those tags via `hatch-vcs` at build time — in a
 tag-versioned project, **never edit a `version =` field by hand** (its
 `pyproject.toml` declares `dynamic = ["version"]`). The script projects
@@ -120,7 +121,7 @@ backlog, auto-ordered → PRs). Tracker setup is one-time via **`/harness-setup`
 - **Issues live on an Obsidian Kanban board** outside the repo —
   `~/tracker/issues/utils` (Syncthing-synced): one `UTILS-<n>-<slug>.md` note
   per issue plus the `Utils.md` board; format in `.claude/tracker.md`. Each
-  issue carries a project (`pdf_crop`/`music-lyrics`/`thermal-qr`/`pxe-boot`)
+  issue carries a project (`pdf_crop`/`music-lyrics`/`thermal-qr`/`pxe-boot`/`worktree-clean`)
   and a type (`feat`/`fix`/`refactor`/`test`/`docs`/`chore`); the card's lane is
   its state: `Todo → In Progress → In Review (PR open) → Done (merged)`. No
   cycles. Never put issues in the repo.

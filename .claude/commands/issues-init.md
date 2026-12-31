@@ -29,7 +29,7 @@ rule. If it's missing, tell the user to run `/harness-setup` first.
    independent, PR-sized chunks and their dependency order. For each chunk pin
    down: an imperative name, the **type** (`feat`/`fix`/`refactor`/`test`/`docs`/
    `chore`), the **project** it touches (`pdf_crop`, `music-lyrics`, `thermal-qr`,
-   `pxe-boot`), a **code map** (files to touch), a test list, and **which sibling
+   `pxe-boot`, `worktree-clean`), a **code map** (files to touch), a test list, and **which sibling
    chunks block it**. Prefer more small independent chunks — disjoint code maps
    are what let `/task-run` parallelize them.
 

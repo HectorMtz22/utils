@@ -39,7 +39,7 @@ id. Follow its format exactly. If the file is missing, tell the user to run
 
 3. **Determine labels per issue:**
    - **Project label** = the sub-project the work touches (`pdf_crop`,
-     `music-lyrics`, `thermal-qr`, `pxe-boot`, or a new sub-project's dir name).
+     `music-lyrics`, `thermal-qr`, `pxe-boot`, `worktree-clean`, or a new sub-project's dir name).
      If the work spans projects, ask the user which project the issue belongs
      to.
    - **Type label** = the conventional-commit type the chunk will land as
