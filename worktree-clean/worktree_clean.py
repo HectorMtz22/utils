@@ -17,14 +17,19 @@ from pathlib import Path
 SKIP_DIRS = {"node_modules", ".venv", "venv"}
 
 # Ignored files that can be rebuilt. Any other ignored file (.env, notes) keeps its worktree.
-REBUILDABLE = [
-    "node_modules", ".venv", "venv", "dist", "build", "coverage", "storybook-static",
-    "__pycache__", "*.pyc", "*.egg-info", ".pytest_cache", ".ruff_cache", ".mypy_cache",
-    "*.tsbuildinfo", ".eslintcache", ".husky/_", ".DS_Store",
+# These count wherever they are in a path: tools fill them, and some ignore their own content,
+# so git names each file inside.
+TOOL_FILES = [
+    "node_modules", ".venv", "__pycache__", "*.pyc", "*.egg-info", ".pytest_cache",
+    ".ruff_cache", ".mypy_cache", "*.tsbuildinfo", ".eslintcache", ".husky/_", ".DS_Store",
 ]  # fmt: skip
+# These count only when the whole folder is ignored: a tracked build/ may hold a .env.
+BUILD_OUTPUT = ["dist", "build", "coverage", "storybook-static", "venv"]
 
-# Set when run from a git hook; they would point every command at that one repo.
-GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
+# Would point every command at one repo: git sets the first ones when it runs a hook.
+LOCATION_VARS = {
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GH_REPO",
+}  # fmt: skip
 
 
 class CommandError(Exception):
@@ -44,12 +49,12 @@ class Worktree:
     removable: bool = False
 
 
-def _run(cwd: Path, *command: str) -> str:
-    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+def _run(cwd: Path, *command: str, timeout: float | None = 60) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in LOCATION_VARS}
     try:
         done = subprocess.run(
             command, cwd=cwd, env=env, capture_output=True, text=True,
-            errors="surrogateescape", stdin=subprocess.DEVNULL, timeout=60,
+            errors="surrogateescape", stdin=subprocess.DEVNULL, timeout=timeout,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired) as e:
         raise CommandError(str(e)) from e
@@ -59,50 +64,47 @@ def _run(cwd: Path, *command: str) -> str:
     return done.stdout
 
 
-def git(cwd: Path, *args: str) -> str:
-    return _run(cwd, "git", *args)
+def git(cwd: Path, *args: str, timeout: float | None = 60) -> str:
+    # A repo's own config can name an fsmonitor program; don't run it just for looking.
+    return _run(cwd, "git", "-c", "core.fsmonitor=false", *args, timeout=timeout)
 
 
 def gh(cwd: Path, *args: str) -> str:
     return _run(cwd, "gh", *args)
 
 
-def find_repos(root: Path) -> Iterator[Path]:
-    """Main checkouts under root, plus the repo root itself is in."""
-    try:
-        # The first worktree listed is always the main checkout.
-        listing = git(root, "worktree", "list", "--porcelain", "-z")
-        yield Path(listing.split("\0")[0].removeprefix("worktree ")).resolve()
-    except CommandError:
-        pass
+def find_git_folders(root: Path) -> Iterator[Path]:
+    """Folders to ask for worktrees: root, which may be inside a repo, and every repo under it."""
+    yield root
     for folder, dirs, files in os.walk(root):
         if ".git" in files:  # a linked worktree or submodule; its repo lists it
             dirs.clear()
             continue
         if ".git" in dirs:
-            yield Path(folder).resolve()
+            yield Path(folder)
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and d != ".git"]
 
 
-def linked_worktrees(repo: Path) -> list[Worktree]:
-    found = []
-    records = git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")
-    for record in records[1:]:  # the first is the main checkout
-        fields = dict(line.partition(" ")[::2] for line in record.split("\0") if line)
-        if "worktree" not in fields:
-            continue
-        path = Path(fields["worktree"])
-        found.append(
-            Worktree(
-                repo=repo,
-                path=path,
-                head=fields.get("HEAD", ""),
-                branch=fields["branch"].removeprefix("refs/heads/") if "branch" in fields else None,
-                locked="locked" in fields,
-                missing=not path.is_dir(),
-            )
+def linked_worktrees(folder: Path) -> list[Worktree]:
+    """The worktrees of the repo that folder is in, without its main checkout."""
+    listing = git(folder, "worktree", "list", "--porcelain", "-z")
+    records = [
+        dict(line.partition(" ")[::2] for line in record.split("\0") if line)
+        for record in listing.split("\0\0")
+        if record
+    ]
+    repo = Path(records[0]["worktree"])  # the main checkout always comes first
+    return [
+        Worktree(
+            repo=repo,
+            path=Path(fields["worktree"]),
+            head=fields.get("HEAD", ""),
+            branch=fields["branch"].removeprefix("refs/heads/") if "branch" in fields else None,
+            locked="locked" in fields,
+            missing="prunable" in fields or not Path(fields["worktree"]).is_dir(),
         )
-    return found
+        for fields in records[1:]
+    ]
 
 
 def pr_state(tree: Worktree) -> tuple[str, str]:
@@ -141,11 +143,25 @@ def default_branches(repo: Path) -> set[str]:
         return {"main", "master"}
 
 
-def is_rebuildable(path: str, patterns: Iterable[str]) -> bool:
-    """Whether the path, or a folder it is in, matches one of the patterns."""
-    parts = Path(path).parts
-    folders = ["/".join(parts[: i + 1]) for i in range(len(parts))]
-    return any(fnmatch(f, p) or fnmatch(f, f"*/{p}") for f in folders for p in patterns)
+def is_disposable(path: str, discard: Iterable[str]) -> bool:
+    """Whether an ignored path can be rebuilt, or the user said it is fine to lose."""
+    path = path.rstrip("/")
+    parts = path.split("/")
+    path_and_folders = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+    anywhere = [*TOOL_FILES, *(name.rstrip("/") for name in discard)]
+    return _matches(path, BUILD_OUTPUT) or any(_matches(p, anywhere) for p in path_and_folders)
+
+
+def _matches(path: str, patterns: Iterable[str]) -> bool:
+    return any(fnmatch(path, p) or fnmatch(path, f"*/{p}") for p in patterns)
+
+
+def hidden_files(tree: Worktree) -> list[str]:
+    """Files git was told not to check (assume-unchanged, skip-worktree), so edits don't show."""
+    entries = [e for e in git(tree.path, "ls-files", "-v", "-z").split("\0") if e]
+    flagged = [e[2:] for e in entries if e[0] == "S" or e[0].islower()]
+    # A sparse checkout flags the files it leaves out; those aren't there to lose.
+    return [name for name in flagged if os.path.lexists(tree.path / name)]
 
 
 def reason_to_keep(tree: Worktree, discard: Iterable[str]) -> str | None:
@@ -164,17 +180,21 @@ def reason_to_keep(tree: Worktree, discard: Iterable[str]) -> str | None:
     entries = [entry for entry in status.split("\0") if entry]
     if any(not entry.startswith("!! ") for entry in entries):
         return "it has uncommitted files"
-    patterns = [*REBUILDABLE, *discard]
-    precious = [e[3:] for e in entries if not is_rebuildable(e[3:], patterns)]
-    if precious:
-        more = f" and {len(precious) - 3} more" if len(precious) > 3 else ""
-        return f"it has ignored files: {', '.join(precious[:3])}{more}"
+    if precious := [e[3:] for e in entries if not is_disposable(e[3:], discard)]:
+        return f"it has ignored files: {_sample(precious)}"
+    if hidden := hidden_files(tree):
+        return f"git was told not to check: {_sample(hidden)}"
     return None
+
+
+def _sample(names: list[str]) -> str:
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    return ", ".join(names[:3]) + more
 
 
 def classify(tree: Worktree, discard: Iterable[str]) -> Worktree:
     if tree.missing:
-        tree.reason = "its folder is missing (git worktree prune clears it)"
+        tree.reason = "its folder is missing or broken (see git worktree prune)"
         return tree
     if not tree.branch:
         tree.reason = "no branch checked out"
@@ -192,31 +212,42 @@ def classify(tree: Worktree, discard: Iterable[str]) -> Worktree:
 
 
 def scan(root: Path, discard: Iterable[str] = ()) -> list[Worktree]:
-    trees = []
-    for repo in sorted(set(find_repos(Path(root)))):
+    root = Path(root).resolve()
+    found: dict[Path, Worktree] = {}
+    for folder in find_git_folders(root):
         try:
-            trees += linked_worktrees(repo)
+            for tree in linked_worktrees(folder):
+                found.setdefault(tree.path, tree)
         except CommandError as e:
-            print(f"warning: skipped {printable(repo)}: {printable(e)}", file=sys.stderr)
+            if folder != root or (root / ".git").exists():
+                print(f"warning: skipped {printable(folder)}: {printable(e)}", file=sys.stderr)
+    trees = sorted(found.values(), key=lambda tree: (tree.repo, tree.path))
     with ThreadPoolExecutor(max_workers=8) as pool:
         return list(pool.map(lambda tree: classify(tree, discard), trees))
 
 
 def remove(tree: Worktree, discard: Iterable[str]) -> None:
     """Remove the worktree and its branch, unless something changed since the scan."""
-    if git(tree.path, "rev-parse", "HEAD").strip() != tree.head:
-        raise CommandError("it has new commits")
-    if git(tree.path, "symbolic-ref", "--short", "HEAD").strip() != tree.branch:
-        raise CommandError("it switched branch")
+    # GitHub first: it is slow, and the local checks must be the last thing before removing.
     state, reason = pr_state(tree)
     if state != "merged":
-        raise CommandError(reason)
+        raise CommandError(f"kept: {reason}")
     if keep := reason_to_keep(tree, discard):
-        raise CommandError(keep)
-    # No --force: git does its own check for uncommitted files too.
-    git(tree.repo, "worktree", "remove", "--", str(tree.path))
-    # -D because git doesn't recognise a squash merge.
-    git(tree.repo, "branch", "-D", "--", tree.branch or "")
+        raise CommandError(f"kept: {keep}")
+    if git(tree.path, "symbolic-ref", "--short", "HEAD").strip() != tree.branch:
+        raise CommandError("kept: it switched branch")
+    if git(tree.path, "rev-parse", "HEAD").strip() != tree.head:
+        raise CommandError("kept: it has new commits")
+    # No --force: git does its own check for uncommitted files too. No time limit: stopping
+    # halfway through a big folder would leave it broken.
+    git(tree.repo, "worktree", "remove", "--", str(tree.path), timeout=None)
+    try:
+        if git(tree.repo, "rev-parse", f"refs/heads/{tree.branch}").strip() != tree.head:
+            raise CommandError("it has new commits")
+        # -D because git doesn't recognise a squash merge.
+        git(tree.repo, "branch", "-D", "--", tree.branch or "")
+    except CommandError as e:
+        raise CommandError(f"worktree removed, but its branch was kept: {e}") from e
 
 
 def printable(value: object) -> str:
@@ -279,7 +310,7 @@ def run(argv: list[str]) -> int:
             print(f"removed {printable(tree.path)}")
         except (CommandError, ValueError) as e:
             failed += 1
-            print(f"kept {printable(tree.path)}: {printable(e)}", file=sys.stderr)
+            print(f"{printable(tree.path)}: {printable(e)}", file=sys.stderr)
     return 1 if failed else 0
 
 

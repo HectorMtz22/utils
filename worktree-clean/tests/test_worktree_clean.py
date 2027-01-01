@@ -315,6 +315,181 @@ def test_version_flag(capsys):
     assert capsys.readouterr().out == f"worktree-clean {version('worktree-clean')}\n"
 
 
+def hook(monkeypatch, name, when, action):
+    """Run action once, just before the first git/gh call that `when` accepts."""
+    real = getattr(wc, name)
+    pending = [action]
+
+    def wrapper(cwd, *args, **kwargs):
+        if pending and when(args):
+            pending.pop()()
+        return real(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(wc, name, wrapper)
+
+
+def test_commit_made_during_the_github_recheck_is_kept(repo, worktree, prs, monkeypatch):
+    merged(worktree, prs)
+
+    def answer(_=""):
+        hook(monkeypatch, "gh", lambda _: True, lambda: commit(worktree, "late.txt"))
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert wc.run([str(repo), "--delete"]) == 1
+    assert (worktree / "late.txt").exists()
+
+
+def test_commit_made_at_the_last_moment_keeps_the_branch(
+    repo, worktree, prs, monkeypatch, capsys
+):
+    merged(worktree, prs)
+    late = []
+    hook(
+        monkeypatch, "git", lambda args: args[:2] == ("worktree", "remove"),
+        lambda: late.append(commit(worktree, "late.txt")),
+    )  # fmt: skip
+    code, _ = run(monkeypatch, "y", repo, "--delete")
+    assert code == 1
+    assert git(repo, "rev-parse", "feat/one") == late[0]
+    assert "worktree removed, but its branch was kept" in capsys.readouterr().err
+
+
+def test_branch_that_cannot_be_deleted_is_reported(repo, worktree, prs, monkeypatch, capsys):
+    merged(worktree, prs)
+    real = wc.git
+
+    def failing(cwd, *args, **kwargs):
+        if args[0] == "branch":
+            raise wc.CommandError("refused")
+        return real(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(wc, "git", failing)
+    code, _ = run(monkeypatch, "y", repo, "--delete")
+    assert code == 1
+    assert not worktree.exists()
+    assert "worktree removed, but its branch was kept: refused" in capsys.readouterr().err
+
+
+def test_removal_has_no_time_limit(repo, worktree, prs, monkeypatch):
+    merged(worktree, prs)
+    limits = {}
+    real = subprocess.run
+
+    def spy(command, **kwargs):
+        if "remove" in command:
+            limits["remove"] = kwargs["timeout"]
+        return real(command, **kwargs)
+
+    monkeypatch.setattr(wc.subprocess, "run", spy)
+    run(monkeypatch, "y", repo, "--delete")
+    assert limits == {"remove": None}
+
+
+def test_secret_in_a_tracked_folder_named_like_build_output_is_kept(repo, worktree, prs):
+    (worktree / "build").mkdir()
+    commit(worktree, "build/release.sh")
+    merged(worktree, prs)
+    (worktree / "build" / ".env").write_text("SECRET=1")
+    found = only(repo)
+    assert not found.removable
+    assert "build/.env" in found.reason
+
+
+def test_discard_accepts_a_trailing_slash(repo, worktree, prs):
+    merged(worktree, prs)
+    (worktree / "scratch").mkdir()
+    (worktree / "scratch" / "notes").write_text("x")
+    [found] = wc.scan(repo, discard=["scratch/"])
+    assert found.removable
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_edits_hidden_from_git_status_are_kept(repo, worktree, prs, flag):
+    merged(worktree, prs)
+    git(worktree, "update-index", flag, "one.txt")
+    (worktree / "one.txt").write_text("my local settings")
+    found = only(repo)
+    assert not found.removable
+    assert "one.txt" in found.reason
+
+
+def test_files_left_out_by_sparse_checkout_do_not_matter(repo, worktree, prs):
+    (worktree / "big").mkdir()
+    commit(worktree, "big/file")
+    merged(worktree, prs)
+    git(worktree, "sparse-checkout", "set", "--no-cone", "/*", "!/big/")
+    assert not (worktree / "big" / "file").exists()
+    assert only(repo).removable
+
+
+def test_repo_settings_cannot_run_a_command(repo, worktree, prs, tmp_path, monkeypatch):
+    merged(worktree, prs)
+    ran = tmp_path / "ran"
+    script = tmp_path / "monitor.sh"
+    script.write_text(f"#!/bin/sh\ntouch {ran}\n")
+    script.chmod(0o755)
+    git(repo, "config", "core.fsmonitor", str(script))
+    run(monkeypatch, "y", repo, "--delete")
+    assert not worktree.exists()
+    assert not ran.exists()
+
+
+def test_environment_cannot_redirect_the_lookup(tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_REPO", "other/repo")
+    monkeypatch.setenv("GIT_DIR", "/nowhere")
+    seen = wc._run(tmp_path, "env")
+    assert "GH_REPO" not in seen
+    assert "GIT_DIR" not in seen
+
+
+def test_broken_git_folder_does_not_list_the_parent_twice(repo, worktree, prs):
+    (repo / "vendor" / ".git").mkdir(parents=True)
+    found = only(repo.parent)
+    assert found.repo == repo.resolve()
+
+
+def test_folder_that_lost_its_git_link_is_kept(repo, worktree, prs):
+    merged(worktree, prs)
+    (worktree / ".git").unlink()
+    found = only(repo)
+    assert (found.state, found.removable) == ("unknown", False)
+
+
+def test_worktree_with_a_submodule_survives(repo, worktree, prs, tmp_path, monkeypatch):
+    library = tmp_path / "library"
+    library.mkdir()
+    git(library, "init", "-qb", "main")
+    commit(library, "lib.txt")
+    git(worktree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "lib")
+    git(worktree, "commit", "-qm", "lib")
+    # Hidden by config: an edit in there doesn't show in git status.
+    git(worktree, "config", "diff.ignoreSubmodules", "all")
+    (worktree / "lib" / "lib.txt").write_text("edited")
+    merged(worktree, prs)
+    run(monkeypatch, "y", repo, "--delete")
+    assert (worktree / "lib" / "lib.txt").read_text() == "edited"
+
+
+def test_worktree_inside_another_survives(repo, worktree, prs, monkeypatch):
+    inner = worktree / ".worktrees" / "inner"
+    git(worktree, "worktree", "add", "-qb", "inner", str(inner))
+    (inner / "note").write_text("x")
+    merged(worktree, prs)
+    run(monkeypatch, "y", repo, "--delete")
+    assert (inner / "note").exists()
+
+
+def test_odd_names(repo, prs, monkeypatch):
+    path = repo.parent / "-odd na\nme \x1b[31m"
+    git(repo, "worktree", "add", "-qb", "feat/odd", str(path))
+    head = commit(path, "a")
+    prs["feat/odd"] = [pr("MERGED", head)]
+    code, _ = run(monkeypatch, "y", repo, "--delete")
+    assert code == 0
+    assert not path.exists()
+
+
 def test_a_path_that_is_not_a_folder_is_an_error(tmp_path, prs):
     with pytest.raises(SystemExit) as error:
         wc.run([str(tmp_path / "nope")])

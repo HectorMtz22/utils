@@ -42,11 +42,13 @@ the worktree's current commit. Commits made after the merge keep the worktree.
 - Anything that isn't `merged`.
 - Worktrees with uncommitted or untracked files, locked ones, the one you are in, and
   any on the default branch.
+- Worktrees with files Git was told not to check (`assume-unchanged`, `skip-worktree`).
 - Worktrees with ignored files that can't be rebuilt, such as `.env`. Dependencies and
   build output (`node_modules`, `.venv`, `dist`, …) don't count. Use `--discard NAME`
   for others you don't need.
 
-Each worktree is checked again right before it is removed.
+Each worktree, and its pull request, is checked again right before it is removed. If a
+commit still slips in, its branch is kept.
 
 ## Tests
 
