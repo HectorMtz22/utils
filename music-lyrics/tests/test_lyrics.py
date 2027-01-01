@@ -236,7 +236,7 @@ import pytest
 
 from mutagen.flac import FLAC, Picture
 
-from conftest import make_flac
+from conftest import EVIL, assert_clean, make_flac
 
 
 def test_main_knows_existing_lrc_from_the_listing(tmp_path, monkeypatch, capsys):
@@ -445,13 +445,6 @@ def test_main_never_overwrites_a_symlinked_lrc(tmp_path, monkeypatch, capsys):
 # names and tags are untrusted: nothing in them may reach the terminal as a control code
 # ---------------------------------------------------------------------------
 
-EVIL = "x\x1b[31m\nFORGED"  # an escape sequence and a newline in a name or tag
-
-
-def assert_clean(out):
-    assert "\x1b" not in out
-    assert not [l for l in out.splitlines() if l.strip().startswith("FORGED")]
-
 
 def test_main_cleans_names_in_ya_existe_and_sin_tags(tmp_path, monkeypatch, capsys):
     _library_of(tmp_path, monkeypatch, f"{EVIL}.flac", f"{EVIL}.lrc", f"b{EVIL}.flac",
@@ -470,18 +463,21 @@ def test_main_cleans_tags_but_looks_up_and_saves_the_originals(tmp_path, monkeyp
                         lambda p: (f"Art{EVIL}", f"Song{EVIL}") if p.endswith(".flac") else (None, None))
     looked_up = []
     monkeypatch.setattr(lyrics_on_nas, "resolve_synced",
-                        lambda a, t, say=print: looked_up.append((a, t)) or ("[00:01]x", "lrclib"))
+                        lambda a, t, say=print: looked_up.append((a, t)) or ("[00:01]x\n[00:02]y\n", "lrclib"))
     lyrics_on_nas.main()
     assert_clean(capsys.readouterr().out)
     assert looked_up == [(f"Art{EVIL}", f"Song{EVIL}")]  # clean_title only strips brackets
-    assert (tmp_path / f"{EVIL}.lrc").read_text() == "[00:01]x"
+    assert (tmp_path / f"{EVIL}.lrc").read_text() == "[00:01]x\n[00:02]y\n"  # newlines kept
 
 
 def test_main_cleans_errors_that_quote_the_tags(tmp_path, monkeypatch, capsys):
     _library_of(tmp_path, monkeypatch, "a.flac")
     monkeypatch.setattr(lyrics_on_nas, "get_tags", lambda p: (f"Art{EVIL}", f"Song{EVIL}"))
 
+    sent = []
+
     def get(url, **kw):
+        sent.append(kw["params"])
         raise RuntimeError("failed for " + " ".join(map(str, kw["params"].values())))
 
     monkeypatch.setattr(lyrics_on_nas.requests, "get", get)
@@ -489,6 +485,9 @@ def test_main_cleans_errors_that_quote_the_tags(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Error con lrclib" in out
     assert_clean(out)
+    lrclib, netease = sent  # the requests carry the original tags
+    assert lrclib == {"artist_name": f"Art{EVIL}", "track_name": f"Song{EVIL}"}
+    assert netease["s"] == f"Art{EVIL} Song{EVIL}"
 
 
 def test_warn_outside_a_track_is_cleaned_too(capsys):

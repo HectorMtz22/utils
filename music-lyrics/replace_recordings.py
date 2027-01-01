@@ -16,7 +16,7 @@ TRASH_DIR = "_replaced_recordings"
 WORKERS = 16  # over SMB most time is waiting on round trips, so overlap them
 
 
-_UNSAFE = re.compile("[\u202a-\u202e\u2066-\u2069]")  # bidi embeddings, overrides, isolates
+_UNSAFE = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # bidi marks, embeddings, overrides, isolates
 
 
 def printable(text):

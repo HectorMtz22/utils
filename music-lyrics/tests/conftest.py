@@ -21,3 +21,12 @@ def make_flac(path, vendor="reference libFLAC 1.4.2 20221022", seconds=1, **tags
         audio[key] = value
     audio.save()
     return str(path)
+
+
+EVIL = "x\x1b[31m\nFORGED"  # an escape sequence and a newline, for an untrusted name or tag
+
+
+def assert_clean(out):
+    """No control code reached the output, and no newline in a name started a line of its own."""
+    assert "\x1b" not in out and "\x9b" not in out
+    assert not [line for line in out.splitlines() if line.lstrip(" -").startswith("FORGED")]

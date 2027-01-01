@@ -4,6 +4,7 @@ import unicodedata
 import pytest
 
 import playlist_covers as pc
+from conftest import EVIL, assert_clean
 from replace_recordings import Library
 
 COVER = b"\xff\xd8 fake jpeg bytes \xff\xd9"
@@ -308,13 +309,6 @@ def test_apply_lists_each_copy_once_and_counts(tmp_path, capsys):
 # ---------------------------------------------------------------------------
 # names are untrusted: nothing a file name holds may reach the terminal as a control code
 # ---------------------------------------------------------------------------
-
-EVIL = "x\x1b[31m\nFORGED"  # an escape sequence and a newline in a name
-
-
-def assert_clean(out):
-    assert "\x1b" not in out
-    assert not [l for l in out.splitlines() if l.strip().startswith("FORGED")]
 
 
 def test_preview_cleans_names_in_every_section(tmp_path, capsys):
