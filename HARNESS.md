@@ -92,7 +92,7 @@ implementation agent works against.
 in `.claude/tracker.md`). One issue ≈ one PR-sized chunk. Each issue gets:
 
 - A **note** `UTILS-<n>-<slug>.md` with `project` (`pdf_crop`, `music-lyrics`,
-  `thermal-qr`, `pxe-boot`) and `type` (`feat`, `fix`, `refactor`, `test`,
+  `thermal-qr`, `pxe-boot`, `worktree-clean`) and `type` (`feat`, `fix`, `refactor`, `test`,
   `docs`, `chore`) in its frontmatter, and a body carrying the problem,
   approach, code map, test list, and the local spec filename.
 - A **card** in the board's `Todo` lane, tagged `#<project> #<type>`. The lane

@@ -15,6 +15,7 @@ There is no shared package — keep projects independent.
 | [`music-lyrics/`](music-lyrics/) | Script: fetch synced/plain lyrics from lrclib.net for a local library | Python 3.10+, `uv`, requests, mutagen | none yet |
 | [`thermal-qr/`](thermal-qr/) | Shell script: print a QR to a macOS ESC/POS thermal printer | bash + inline `python3` | `cd thermal-qr && ./tests/run.sh` |
 | [`pxe-boot/`](pxe-boot/) | macOS CLI to PXE-boot a PC on the LAN (netboot.xyz or local ISO) | Python 3.12, `uv`, pytest | `cd pxe-boot && uv run pytest` |
+| [`worktree-clean/`](worktree-clean/) | CLI: find git worktrees across repos, remove the merged ones | Python 3.12, `uv`, pytest | `cd worktree-clean && uv run pytest` |
 
 `pdf_crop/` is the **gold-standard layout** — mirror it when a project grows
 past a single script:
@@ -58,6 +59,10 @@ MUSIC_DIR=/path/to/music uv run python lyrics_on_nas.py   # run (default dir: /V
 ./thermal-qr/print-qr.sh "https://example.com" "caption"   # CLI
 ./thermal-qr/print-qr.sh                                    # TUI
 cd thermal-qr && ./tests/run.sh                             # test
+
+# worktree-clean
+cd worktree-clean && uv sync && uv run pytest               # test
+uv run worktree-clean ~/dev                                 # run (lists only)
 ```
 
 ## Conventions
@@ -76,7 +81,8 @@ cd thermal-qr && ./tests/run.sh                             # test
 ### Releasing / versioning
 
 Releases are **git tags** named `<project-dir>-vX.Y.Z` (e.g. `pdf_crop-v0.2.0`,
-`pxe-boot-v0.1.9`). The `uv`/hatchling projects (`pdf_crop`, `pxe-boot`) derive
+`pxe-boot-v0.1.9`). The `uv`/hatchling projects (`pdf_crop`, `pxe-boot`,
+`worktree-clean`) derive
 their version automatically from those tags via `hatch-vcs` at build time — in a
 tag-versioned project, **never edit a `version =` field by hand** (its
 `pyproject.toml` declares `dynamic = ["version"]`). The script projects
@@ -115,7 +121,7 @@ backlog, auto-ordered → PRs). Tracker setup is one-time via **`/harness-setup`
 - **Issues live on an Obsidian Kanban board** outside the repo —
   `~/tracker/issues/utils` (Syncthing-synced): one `UTILS-<n>-<slug>.md` note
   per issue plus the `Utils.md` board; format in `.claude/tracker.md`. Each
-  issue carries a project (`pdf_crop`/`music-lyrics`/`thermal-qr`/`pxe-boot`)
+  issue carries a project (`pdf_crop`/`music-lyrics`/`thermal-qr`/`pxe-boot`/`worktree-clean`)
   and a type (`feat`/`fix`/`refactor`/`test`/`docs`/`chore`); the card's lane is
   its state: `Todo → In Progress → In Review (PR open) → Done (merged)`. No
   cycles. Never put issues in the repo.

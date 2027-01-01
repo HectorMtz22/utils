@@ -1,0 +1,33 @@
+[project]
+name = "worktree-clean"
+dynamic = ["version"]
+description = "Find git worktrees across repos and remove the ones already merged"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+worktree-clean = "worktree_clean:main"
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+tag-pattern = "worktree-clean-v(?P<version>.+)"
+fallback-version = "0.0.0"
+
+[tool.hatch.version.raw-options]
+root = ".."
+git_describe_command = ["git", "describe", "--dirty", "--tags", "--long", "--match", "worktree-clean-v*"]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["worktree_clean.py"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib"

@@ -66,7 +66,7 @@ advance them.
 - **States** are the board lanes: `Todo` → `In Progress` → `In Review` (PR
   open) → `Done` (merged). The lane a card sits in is the only record of state.
 - **Tags:** one **project** (`pdf_crop`, `music-lyrics`, `thermal-qr`,
-  `pxe-boot`) plus one **type** (`feat`, `fix`, `refactor`, `test`, `docs`,
+  `pxe-boot`, `worktree-clean`) plus one **type** (`feat`, `fix`, `refactor`, `test`, `docs`,
   `chore`) per issue — in the note's frontmatter and as `#tags` on the card.
 - **No cycles.**
 - One issue ≈ one PR-sized chunk; independent issues enable parallel agents.

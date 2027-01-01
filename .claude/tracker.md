@@ -36,7 +36,7 @@ topic, e.g. `UTILS-100-range-presets.md`).
 ---
 id: UTILS-100
 title: "feat(pdf_crop): add page-range presets"
-project: pdf_crop            # pdf_crop | music-lyrics | thermal-qr | pxe-boot | <new sub-project>
+project: pdf_crop            # pdf_crop | music-lyrics | thermal-qr | pxe-boot | worktree-clean | <new sub-project>
 type: feat                   # feat | fix | refactor | test | docs | chore | epic
 epic: UTILS-99               # optional: parent epic note id
 blocked_by: [UTILS-98]       # optional: ids that must be merged first
