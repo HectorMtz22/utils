@@ -8,7 +8,7 @@ import requests
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3
 
-from replace_recordings import read_flac_tags, walk_library
+from replace_recordings import printable, read_flac_tags, walk_library
 
 MUSIC_DIR = os.environ.get("MUSIC_DIR", "/Volumes/music-library")
 LOOKUP_WORKERS = 4  # songs looked up at once: overlaps NAS and web waits, stays polite to the APIs
@@ -26,7 +26,7 @@ _track = threading.local()  # where the track being looked up in this thread col
 
 def warn(message):
     """A warning from deep in a lookup: kept with its track's lines when in fetch_song."""
-    getattr(_track, "say", print)(message)
+    getattr(_track, "say", print)(printable(message))
 
 
 def clean_title(title):
@@ -185,13 +185,13 @@ def main():
             continue
         lrc = unicodedata.normalize("NFC", os.path.splitext(filepath)[0] + ".lrc").casefold()
         if lrc in existing:
-            print(f"✓ Ya existe: {file}")
+            print(f"✓ Ya existe: {printable(file)}")
         else:
             songs.setdefault(lrc, []).append(filepath)
     with ThreadPoolExecutor(LOOKUP_WORKERS) as pool:
         try:
             for lines in pool.map(fetch_song, songs.values()):  # in library order: a slow track holds back the rest
-                print("\n".join(lines))
+                print("\n".join(printable(line) for line in lines))  # each line on its own: a name can't forge one
         except KeyboardInterrupt:  # map() queued every song: drop the rest, don't wait them out
             pool.shutdown(wait=False, cancel_futures=True)
             raise
